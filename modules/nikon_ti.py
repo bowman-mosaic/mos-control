@@ -8,7 +8,8 @@ Architecture (discovered via probe):
   - Numeric values are IMipParameter objects — read/write via .RawValue
   - Drives expose MoveAbsolute(val) and MoveRelative(val) methods
   - Shutters expose Open() and Close() methods
-  - Drive units are in nm (nanometers)
+  - Drive Position and MoveRelative are encoder counts, not micrometers.
+    Resolution is the size of one count. On this Ti it is 25 nm.
 
 Hardware mapping (inverted microscope — "dia"/transmitted comes from top):
   DiaShutter          Sutter Lambda SC SmartShutter (transmitted light, top)
@@ -18,7 +19,7 @@ Hardware mapping (inverted microscope — "dia"/transmitted comes from top):
   FilterBlockCassette1  Fluorescence filter cassette
   LightPathDrive      Eyepiece / port selector (manual control only)
   ZDrive              Focus (nm)
-  XDrive / YDrive     Stage (nm)
+  XDrive / YDrive     Stage (encoder counts; 25 nm each on this Ti)
   PFS                 Perfect Focus System
 """
 
@@ -305,27 +306,173 @@ def z_move_relative(delta_nm):
 
 # ── XY drive (stage, units: nm) ─────────────────────────────────────────────
 
+# Nikon documents Position as encoder counts. Value's unit is one count,
+# and Resolution is the size of that count. This controller reports 25.
+_DEFAULT_NM_PER_COUNT = 25
+# Y Value is limited to ±375000 counts. Stay under that in one command.
+_MAX_COUNT_STEP = 300_000
+
+
+def _nm_per_count(dev):
+    """Nanometers per encoder count, from the drive's Resolution property."""
+    try:
+        resolution = int(_read_param(dev.Resolution))
+    except Exception:
+        resolution = 0
+    if resolution <= 0:
+        return _DEFAULT_NM_PER_COUNT
+    return resolution
+
+
+def _counts_to_nm(counts, nm_per_count):
+    return int(round(int(counts) * int(nm_per_count)))
+
+
+def _nm_to_counts(nm, nm_per_count):
+    return int(round(float(nm) / float(nm_per_count)))
+
+
 def xy_get_position():
+    """Return XY position in nanometers."""
     def _do():
-        return {"x": _read_param(_dev("XDrive").Position),
-                "y": _read_param(_dev("YDrive").Position)}
+        x = _dev("XDrive")
+        y = _dev("YDrive")
+        return {
+            "x": _counts_to_nm(_read_param(x.Position), _nm_per_count(x)),
+            "y": _counts_to_nm(_read_param(y.Position), _nm_per_count(y)),
+        }
     return _com_call(_do)
 
+def _limit_nm(dev, name):
+    try:
+        value = _read_param(getattr(dev, name))
+        return int(value)
+    except Exception:
+        return None
+
+
+def _range_error(axis, nm, lo, hi):
+    lo_txt = f"{lo / 1e6:.3f}" if lo is not None else "?"
+    hi_txt = f"{hi / 1e6:.3f}" if hi is not None else "?"
+    return TiError(
+        f"{axis} move to {nm / 1e6:.3f} mm is outside the stage range "
+        f"({lo_txt} to {hi_txt} mm)"
+    )
+
+
+def _move_absolute(drive_name, axis, nm):
+    def _do():
+        dev = _dev(drive_name)
+        _ensure_controlled(dev)
+        scale = _nm_per_count(dev)
+        counts = _nm_to_counts(nm, scale)
+        lo = _limit_nm(dev, "LowerLimit")
+        hi = _limit_nm(dev, "UpperLimit")
+        if (lo is not None and counts < lo) or (hi is not None and counts > hi):
+            raise _range_error(axis, _counts_to_nm(counts, scale),
+                               None if lo is None else _counts_to_nm(lo, scale),
+                               None if hi is None else _counts_to_nm(hi, scale))
+        try:
+            dev.MoveAbsolute(counts)
+        except Exception as e:
+            raise TiError(
+                f"{axis} move to {int(nm) / 1e6:.3f} mm was rejected by the stage. {e}"
+            ) from e
+    _com_call(_do)
+
+
 def x_move_absolute(nm):
-    n = int(nm)
-    _com_call(lambda: _dev("XDrive").MoveAbsolute(n))
+    _move_absolute("XDrive", "X", nm)
 
 def y_move_absolute(nm):
-    n = int(nm)
-    _com_call(lambda: _dev("YDrive").MoveAbsolute(n))
+    _move_absolute("YDrive", "Y", nm)
+
+def xy_limits():
+    """Return stage travel limits in nm, or None if they cannot be read.
+
+    The controller stores these as encoder counts on the Value property.
+    """
+    if not is_connected():
+        return None
+
+    def _do():
+        x = _dev("XDrive")
+        y = _dev("YDrive")
+        x_scale = _nm_per_count(x)
+        y_scale = _nm_per_count(y)
+
+        def _axis(dev, scale, name):
+            raw = _limit_nm(dev, name)
+            if raw is None:
+                return None
+            return _counts_to_nm(raw, scale)
+
+        return {
+            "x_min": _axis(x, x_scale, "LowerLimit"),
+            "x_max": _axis(x, x_scale, "UpperLimit"),
+            "y_min": _axis(y, y_scale, "LowerLimit"),
+            "y_max": _axis(y, y_scale, "UpperLimit"),
+        }
+
+    try:
+        return _com_call(_do)
+    except Exception:
+        return None
+
+
+def relative_move_chunks(delta_nm, step_nm=_MAX_COUNT_STEP):
+    """Split a stage move into commands no larger than ``step_nm``."""
+    remaining = int(delta_nm)
+    step = abs(int(step_nm))
+    if step <= 0:
+        raise ValueError("step must be positive")
+    chunks = []
+    while remaining != 0:
+        if abs(remaining) <= step:
+            chunk = remaining
+        elif remaining > 0:
+            chunk = step
+        else:
+            chunk = -step
+        chunks.append(chunk)
+        remaining -= chunk
+    return chunks
+
+
+def _move_relative(drive_name, axis, delta_nm):
+    d = int(delta_nm)
+    if d == 0:
+        return
+    def _do():
+        dev = _dev(drive_name)
+        _ensure_controlled(dev)
+        scale = _nm_per_count(dev)
+        counts = _nm_to_counts(d, scale)
+        chunks = relative_move_chunks(counts, _MAX_COUNT_STEP)
+        done = 0
+        try:
+            for chunk in chunks:
+                dev.MoveRelative(int(chunk))
+                done += chunk
+        except Exception as e:
+            back = -done
+            for undo in relative_move_chunks(back, _MAX_COUNT_STEP):
+                try:
+                    dev.MoveRelative(int(undo))
+                except Exception:
+                    break
+            raise TiError(
+                f"{axis} move of {d / 1e6:.3f} mm was rejected by the stage. {e}"
+            ) from e
+
+    _com_call(_do)
+
 
 def x_move_relative(delta_nm):
-    d = int(delta_nm)
-    _com_call(lambda: _dev("XDrive").MoveRelative(d))
+    _move_relative("XDrive", "X", delta_nm)
 
 def y_move_relative(delta_nm):
-    d = int(delta_nm)
-    _com_call(lambda: _dev("YDrive").MoveRelative(d))
+    _move_relative("YDrive", "Y", delta_nm)
 
 
 # ── PFS (Perfect Focus System) ──────────────────────────────────────────────

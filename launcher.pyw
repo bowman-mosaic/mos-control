@@ -120,6 +120,9 @@ def _find_server_python() -> list[str]:
 def _start_server(log_file, python_command: list[str]) -> subprocess.Popen:
     env = os.environ.copy()
     env["PYTHONUNBUFFERED"] = "1"
+    # Redirected streams otherwise use the Windows ANSI code page. A pump
+    # worker printing its port route (e.g. 1 → 2) must not die mid-timeline.
+    env["PYTHONIOENCODING"] = "utf-8:backslashreplace"
     creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     return subprocess.Popen(
         python_command

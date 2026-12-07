@@ -373,3 +373,14 @@ class TestStackChannelIdentity:
         channels = [{"color": "none"}, {"color": "green"}]
         ident = ("", "", "none", None)
         assert coolsnap._match_stack_channel_index(channels, ident, 1) == 1
+
+
+def test_measure_overlay_draws_a_yellow_line_on_the_png():
+    rgb = np.zeros((80, 120, 3), dtype=np.uint8)
+    out = coolsnap.draw_measure_overlay(rgb, {
+        "x1": 0.1, "y1": 0.5, "x2": 0.9, "y2": 0.5, "label": "1.00 mm",
+    })
+    assert out.shape == rgb.shape
+    assert not np.array_equal(out, rgb)
+    mid = out[40, 60]
+    assert int(mid[0]) > 200 and int(mid[1]) > 150

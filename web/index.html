@@ -1076,12 +1076,15 @@ option { background:#fff; }
             <div class="live-mosaic-controls">
             <div class="stage-sep"></div>
 
+            <label title="Tiles on each side of a square mosaic">Size</label>
+            <input type="number" id="liveMosaicSize" value="3" min="2" max="9" step="1"
+                   title="N×N fields. Odd sizes center a tile here; even sizes center the middle corner here" style="width:42px">
             <label title="How much of each field is shared with the next tile">Overlap</label>
             <input type="number" id="liveMosaicOverlap" value="10" min="0" max="90" step="1"
                    title="Percent of the field shared with the neighboring tile" style="width:42px">
             <span style="font-size:10px;color:var(--text3)">%</span>
-            <button class="btn btn-sm accent" id="liveMosaicBtn" onclick="liveMosaic3x3()"
-                    title="Save nine fields in a 3×3 grid centered on this position">3×3 Mosaic</button>
+            <button class="btn btn-sm accent" id="liveMosaicBtn" onclick="liveMosaic()"
+                    title="Save an N×N grid of fields around this position">Mosaic</button>
             </div>
           </div>
           <div id="liveAfStatus" style="font-size:11px;color:var(--text3);padding:0 4px 4px;display:none"></div>
@@ -2855,7 +2858,7 @@ document.addEventListener("keydown", (e) => {
   if(handled) e.preventDefault();
 });
 
-async function liveMosaic3x3() {
+async function liveMosaic() {
   if(_mosaicRunning) {
     await api("cam_mosaic_cancel");
     const status = document.getElementById("liveMosaicStatus");
@@ -2864,6 +2867,11 @@ async function liveMosaic3x3() {
   }
   if(!scopeCamConnected) { toast("Connect camera first","error"); return; }
   if(!scopeTiConnected) { toast("Connect the microscope first","error"); return; }
+  const size = parseInt(document.getElementById("liveMosaicSize").value, 10);
+  if(!(size >= 2) || size > 9) {
+    toast("Mosaic size must be from 2 to 9", "error");
+    return;
+  }
   const overlapPct = parseFloat(document.getElementById("liveMosaicOverlap").value);
   if(!(overlapPct >= 0) || overlapPct >= 100) {
     toast("Overlap must be from 0 to 99%", "error");
@@ -2876,9 +2884,9 @@ async function liveMosaic3x3() {
   btn.textContent = "Cancel";
   const status = document.getElementById("liveMosaicStatus");
   status.style.display = "";
-  status.textContent = "Starting 3×3 mosaic…";
+  status.textContent = `Starting ${size}×${size} mosaic…`;
   try {
-    const r = await api("cam_capture_mosaic", 3, 3, overlapPct / 100);
+    const r = await api("cam_capture_mosaic", size, size, overlapPct / 100);
     if(r.error) {
       toast(r.error, "error");
       status.textContent = r.error;
@@ -2890,17 +2898,19 @@ async function liveMosaic3x3() {
     } else {
       const stepXmm = r.step_x_nm / 1e6;
       const stepYmm = r.step_y_nm / 1e6;
+      const frameXmm = (r.frame_x_nm || 0) / 1e6;
+      const frameYmm = (r.frame_y_nm || 0) / 1e6;
       status.textContent =
-        `Saved 9 images · each step ${stepXmm.toFixed(3)} × ${stepYmm.toFixed(3)} mm`;
-      toast("3×3 mosaic saved", "success");
-      logMsg(`3×3 mosaic saved (${r.count} files)`, "camera");
+        `Saved ${r.count} images · ${size}×${size} · frame ${frameXmm.toFixed(3)} × ${frameYmm.toFixed(3)} mm · each step ${stepXmm.toFixed(3)} × ${stepYmm.toFixed(3)} mm`;
+      toast(`${size}×${size} mosaic saved`, "success");
+      logMsg(`${size}×${size} mosaic saved (${r.count} files)`, "camera");
     }
   } catch(e) {
     toast("Mosaic failed: "+e.message, "error");
     status.textContent = "Mosaic failed";
   } finally {
     _mosaicRunning = false;
-    btn.textContent = "3×3 Mosaic";
+    btn.textContent = "Mosaic";
     liveStageRefresh();
     if(wasLive && !scopeLiveActive) await scopeToggleLive();
   }
@@ -3122,6 +3132,16 @@ async function liveHistRangeTyped() {
 
 /* ── Viewer histogram ── */
 async function npyHistUpdate(filename, requestedFrameIdx, requestedSubdir) {
+  if(_npyShowingStitch && _npyStitchHist) {
+    const generation = ++_npyHistogramGeneration;
+    const r = _npyStitchHist;
+    if(generation !== _npyHistogramGeneration) return;
+    const canvas = document.getElementById('npyHistCanvas');
+    _histDraw(canvas, r, _npyDisplayMin, _npyDisplayMax);
+    document.getElementById('npyHistInfo').textContent =
+      r.min + ' – ' + r.max + '  (' + (r.max - r.min) + ')';
+    return;
+  }
   const file = filename || _npyCurrentFile;
   if (!file) return;
   const subdir = requestedSubdir !== undefined ? requestedSubdir : _npySubdir;
@@ -3144,12 +3164,25 @@ async function npyHistUpdate(filename, requestedFrameIdx, requestedSubdir) {
    SCOPE: COOLSNAP CAMERA
    ═══════════════════════════════════════════════════════════════════════════ */
 async function scopeCamConnect() {
-  const r = await api('cam_connect');
-  if(r.error){ toast("Camera: "+r.error,"error"); logMsg("Camera connect: "+r.error,"error"); return; }
+  const btn = document.getElementById("scopeCamConn");
+  btn.disabled = true;
+  btn.textContent = "Connecting…";
+  let r;
+  try {
+    r = await api('cam_connect');
+    if(r.error) throw new Error(r.error);
+  } catch(e) {
+    btn.disabled = false;
+    toast("Camera: "+e.message,"error");
+    logMsg("Camera connect: "+e.message,"error");
+    return;
+  } finally {
+    btn.textContent = "Connect";
+  }
   scopeCamConnected = true;
   document.getElementById("scopeCamBadge").className="badge on";
   document.getElementById("scopeCamBadge").textContent="Online";
-  document.getElementById("scopeCamConn").disabled=true;
+  if(r.image) scopeShowPreview(r.image);
   document.getElementById("scopeCamDisc").disabled=false;
   document.getElementById("scopeCamInfo").textContent =
     r.name+" \u2014 "+r.sensor[0]+"\u00d7"+r.sensor[1]+" "+r.bit_depth+"bit";
@@ -6029,7 +6062,6 @@ let _npyCalibrationActive = false;
 let _npyCalibrationStartPoint = null;
 let _npyMeasureActive = false;
 let _npyMeasureStart = null;
-let _npyMeasureDragging = false;
 let _npyMeasureFractions = null;
 
 async function _npyEnsureScaleConfig() {
@@ -6313,7 +6345,6 @@ _npyCalibrationOverlay.addEventListener("pointercancel", () => {
 function _npyClearMeasure() {
   _npyMeasureActive = false;
   _npyMeasureStart = null;
-  _npyMeasureDragging = false;
   _npyMeasureFractions = null;
   const overlay = document.getElementById("npyMeasureOverlay");
   if(overlay) {
@@ -6404,7 +6435,6 @@ function npyStartMeasure() {
   if(_npyCalibrationActive) _npyStopCalibration(false);
   _npyMeasureFractions = null;
   _npyMeasureStart = null;
-  _npyMeasureDragging = false;
   _npyMeasureActive = true;
   _npyFitMeasureOverlay();
   const overlay = document.getElementById("npyMeasureOverlay");
@@ -6417,7 +6447,7 @@ function npyStartMeasure() {
   btn.classList.add("accent");
   document.getElementById("npyMeasureReadout").textContent = "";
   document.getElementById("npyScaleStatus").textContent =
-    `${_npyFormatMmPerPx(mmPerPx)} mm/px · click two points`;
+    `${_npyFormatMmPerPx(mmPerPx)} mm/px · click the first point`;
 }
 
 function _npyFinishMeasure(endPoint) {
@@ -6449,7 +6479,6 @@ function _npyFinishMeasure(endPoint) {
   };
   _npyMeasureActive = false;
   _npyMeasureStart = null;
-  _npyMeasureDragging = false;
   overlay.style.pointerEvents = "none";
   const btn = document.getElementById("npyMeasureBtn");
   btn.textContent = "Measure";
@@ -6466,11 +6495,8 @@ _npyMeasureOverlay.addEventListener("pointerdown", event => {
   const point = _npyMeasurePoint(event);
   if(!_npyMeasureStart) {
     _npyMeasureStart = point;
-    _npyMeasureDragging = true;
     _npyDrawMeasureLine(point, point);
-    _npyMeasureOverlay.setPointerCapture(event.pointerId);
-    document.getElementById("npyScaleStatus").textContent =
-      "Release on the second point, or click it";
+    document.getElementById("npyScaleStatus").textContent = "Click the second point";
     return;
   }
   _npyDrawMeasureLine(_npyMeasureStart, point);
@@ -6480,21 +6506,8 @@ _npyMeasureOverlay.addEventListener("pointermove", event => {
   if(!_npyMeasureActive || !_npyMeasureStart) return;
   _npyDrawMeasureLine(_npyMeasureStart, _npyMeasurePoint(event));
 });
-_npyMeasureOverlay.addEventListener("pointerup", event => {
-  if(!_npyMeasureActive || !_npyMeasureStart || !_npyMeasureDragging) return;
-  _npyMeasureDragging = false;
-  const endPoint = _npyMeasurePoint(event);
-  const dragged = Math.hypot(
-    endPoint.x - _npyMeasureStart.x, endPoint.y - _npyMeasureStart.y);
-  if(dragged >= 8) {
-    _npyDrawMeasureLine(_npyMeasureStart, endPoint);
-    _npyFinishMeasure(endPoint);
-    return;
-  }
-  document.getElementById("npyScaleStatus").textContent = "Click the second point";
-});
 _npyMeasureOverlay.addEventListener("pointercancel", () => {
-  if(_npyMeasureActive) {
+  if(_npyMeasureActive && !_npyMeasureStart) {
     _npyClearMeasure();
     npyUpdateScaleBar();
   }
@@ -6566,7 +6579,66 @@ function npyOpen(filename) {
 
 let _npySubdir = null;
 
+let _npyMosaicIndex = [];
+let _npyShowingStitch = false;
+let _npyStitchFiles = null;
+let _npyStitchId = null;
+let _npyStitchHist = null;
+
+function _npyMosaicKey(file) {
+  const mosaic = file.scale && file.scale.mosaic;
+  if(!mosaic || mosaic.col == null || mosaic.row == null) return null;
+  return [mosaic.origin_x_nm, mosaic.origin_y_nm, mosaic.cols, mosaic.rows].join(":");
+}
+
+function _npyCaptureListHtml(files, subdir) {
+  const groups = new Map();
+  for(const file of files) {
+    const key = _npyMosaicKey(file);
+    if(!key) continue;
+    if(!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(file);
+  }
+  const seen = new Set();
+  let html = "";
+  const pad = subdir ? ' style="padding-left:28px"' : "";
+  const subAttr = subdir ? ` data-subdir="${subdir}"` : "";
+  for(const file of files) {
+    const key = _npyMosaicKey(file);
+    const tiles = key && groups.get(key);
+    if(tiles && tiles.length >= 2) {
+      if(seen.has(key)) continue;
+      seen.add(key);
+      const id = _npyMosaicIndex.length;
+      _npyMosaicIndex.push({
+        files: tiles.map(tile => tile.name),
+        subdir: subdir || null,
+        cols: tiles[0].scale.mosaic.cols,
+        rows: tiles[0].scale.mosaic.rows,
+      });
+      const mosaic = tiles[0].scale.mosaic;
+      html += `<div class="npy-file" data-mosaic="${id}"${subAttr} onclick="npySelectMosaic(${id})"${pad}>
+        <span class="fname"${subdir ? ' style="font-size:11px"' : ""}>${mosaic.cols}×${mosaic.rows} mosaic</span>
+        <span class="fmeta">${tiles.length} tiles</span>
+      </div>`;
+      continue;
+    }
+    const dims = file.shape.length === 3
+      ? `${subdir ? file.shape[0] + "f" : file.shape[0] + " frames"}, ${file.shape[2]}×${file.shape[1]}`
+      : file.shape.length === 2 ? `${file.shape[1]}×${file.shape[0]}` : "?";
+    const click = subdir
+      ? `npySelectFile('${file.name}','${subdir}')`
+      : `npySelectFile('${file.name}', null)`;
+    html += `<div class="npy-file" data-name="${file.name}"${subAttr} onclick="${click}"${pad}>
+      <span class="fname"${subdir ? ' style="font-size:11px"' : ""}>${file.name}</span>
+      <span class="fmeta">${dims}</span>
+    </div>`;
+  }
+  return html;
+}
+
 async function npyRefreshList(autoSelect) {
+  _npyMosaicIndex = [];
   await _npyEnsureScaleConfig();
   const sidebar = document.getElementById("npySidebar");
   const r = await api('cam_list_experiments');
@@ -6606,15 +6678,7 @@ async function npyRefreshList(autoSelect) {
 
   if(looseFiles.length) {
     html += '<div style="border-bottom:1px solid var(--border)">';
-    for(const f of looseFiles) {
-      const dims = f.shape.length === 3
-        ? `${f.shape[0]} frames, ${f.shape[2]}×${f.shape[1]}`
-        : f.shape.length === 2 ? `${f.shape[1]}×${f.shape[0]}` : '?';
-      html += `<div class="npy-file" data-name="${f.name}" onclick="npySelectFile('${f.name}', null)">
-        <span class="fname">${f.name}</span>
-        <span class="fmeta">${dims}</span>
-      </div>`;
-    }
+    html += _npyCaptureListHtml(looseFiles, null);
     html += '</div>';
   }
 
@@ -6644,15 +6708,7 @@ async function npyToggleType(el, subdir) {
     filesDiv.innerHTML = '<div style="padding:4px 28px;font-size:10px;color:var(--text3)">Empty</div>';
     return;
   }
-  filesDiv.innerHTML = files.map(f => {
-    const dims = f.shape.length === 3
-      ? `${f.shape[0]}f, ${f.shape[2]}×${f.shape[1]}`
-      : f.shape.length === 2 ? `${f.shape[1]}×${f.shape[0]}` : '?';
-    return `<div class="npy-file" data-name="${f.name}" data-subdir="${subdir}" onclick="npySelectFile('${f.name}','${subdir}')" style="padding-left:28px">
-      <span class="fname" style="font-size:11px">${f.name}</span>
-      <span class="fmeta">${dims}</span>
-    </div>`;
-  }).join("");
+  filesDiv.innerHTML = _npyCaptureListHtml(files, subdir);
 }
 
 /* ── Viewer: type detection ── */
@@ -6761,6 +6817,10 @@ function npySelectFile(filename, subdir) {
   clearTimeout(_npyDebounce);
   clearTimeout(_npyBcgDebounce);
   const fileSelectionGeneration = ++_npyFileSelectionGeneration;
+  _npyShowingStitch = false;
+  _npyStitchFiles = null;
+  _npyStitchId = null;
+  _npyStitchHist = null;
   _npyCurrentFile = filename;
   _npySubdir = subdir;
   _npyShowingStack = false;
@@ -6807,6 +6867,85 @@ function npySelectFile(filename, subdir) {
 }
 function npySelect(filename) { npySelectFile(filename, null); }
 
+async function npySelectMosaic(id) {
+  const entry = _npyMosaicIndex[id];
+  if(!entry) return;
+  npyPlayStop(false);
+  npyStackTlStop(false);
+  if(_npyCalibrationActive) _npyStopCalibration(false);
+  if(_npyMeasureActive || _npyMeasureFractions) _npyClearMeasure();
+  clearTimeout(_npyDebounce);
+  clearTimeout(_npyBcgDebounce);
+  ++_npyFileSelectionGeneration;
+  _npyShowingStitch = true;
+  _npyStitchFiles = entry.files.slice();
+  _npyStitchId = id;
+  _npyStitchHist = null;
+  _npyCurrentFile = entry.files[0];
+  _npySubdir = entry.subdir;
+  _npyShowingStack = false;
+  _npyShowingMerge = false;
+  _npyFrameScale = null;
+  _npyFrameWidth = 0;
+  _npyFileTypeCache = "snap";
+  document.getElementById("npyScaleControls").style.display = "flex";
+  npyUpdateScaleBar();
+  document.querySelectorAll(".npy-file").forEach(el => {
+    el.classList.toggle("active", el.dataset.mosaic === String(id));
+  });
+  npyBcgReset(true);
+  document.getElementById("npyBcgControls").style.display = "block";
+  document.getElementById("npyMergeControls").style.display = "none";
+  document.getElementById("npyFrameControls").style.display = "none";
+  document.getElementById("npyChannelControls").style.display = "none";
+  document.getElementById("npyStackTlControls").style.display = "none";
+  document.getElementById("npyStackBtn").style.display = "none";
+  document.getElementById("npyMergeBtn").style.display = "none";
+  document.getElementById("npyExportImgBtn").style.display = "";
+  document.getElementById("npyExportVidBtn").style.display = "none";
+  document.getElementById("npyExportStatus").textContent = "";
+  npyLoadStitch();
+}
+
+async function npyLoadStitch() {
+  if(!_npyShowingStitch || !_npyStitchFiles) return;
+  const requestGeneration = ++_npyFrameRequestGeneration;
+  const files = _npyStitchFiles.slice();
+  const subdir = _npySubdir;
+  const stitchId = _npyStitchId;
+  const bcg = _npyBcgValues();
+  let r;
+  try {
+    r = await api("cam_stitch_preview", files, subdir,
+                  bcg.brightness, bcg.contrast, bcg.gamma,
+                  _npyDisplayMin, _npyDisplayMax);
+  } catch(e) {
+    if(requestGeneration === _npyFrameRequestGeneration) {
+      document.getElementById("npyFileInfo").textContent =
+        "Stitch failed. Restart the control server and try again.";
+    }
+    return;
+  }
+  const stillCurrent = () =>
+    requestGeneration === _npyFrameRequestGeneration &&
+    _npyShowingStitch && _npyStitchId === stitchId && subdir === _npySubdir;
+  if(!stillCurrent()) return;
+  if(r.error) {
+    document.getElementById("npyFileInfo").textContent = r.error;
+    return;
+  }
+  const imageUrl = "data:image/jpeg;base64," + r.image;
+  const img = document.getElementById("npyImage");
+  img.src = imageUrl;
+  img.style.display = "block";
+  document.getElementById("npyPlaceholder").style.display = "none";
+  _npySetFrameScale(r);
+  _npyStitchHist = {hist: r.hist, min: r.min, max: r.max};
+  const label = `${r.width}×${r.height} px stitched from ${files.length} tiles`;
+  document.getElementById("npyFileInfo").textContent = label;
+  _npyDisplayedFrameCommitted(_npyCurrentFile, 0, subdir, false);
+}
+
 /* ── BCG helpers ── */
 function _npyBcgValues() {
   return {
@@ -6836,8 +6975,25 @@ function npyBcgChanged() {
   _npyBcgDebounce = setTimeout(() => { if(_npyCurrentFile) npyReloadCurrent(); }, 120);
 }
 async function npyAutoAdjust() {
-  if(!_npyCurrentFile) return;
+  if(!_npyCurrentFile && !_npyShowingStitch) return;
   if(_npyPlaying) npyPlayStop(false);
+  if(_npyShowingStitch) {
+    const files = _npyStitchFiles.slice();
+    const subdir = _npySubdir;
+    const r = await api("cam_stitch_preview", files, subdir, 0, 100, 1, null, null);
+    if(!_npyShowingStitch || subdir !== _npySubdir) return;
+    if(r.error) { toast(r.error, "error"); return; }
+    _npyDisplayMin = r.display_min;
+    _npyDisplayMax = r.display_max;
+    document.getElementById("npyBrightness").value = 0;
+    document.getElementById("npyContrast").value = 100;
+    document.getElementById("npyGamma").value = 100;
+    document.getElementById("npyBrightnessVal").textContent = "0";
+    document.getElementById("npyContrastVal").textContent = "100";
+    document.getElementById("npyGammaVal").textContent = "1.00";
+    npyLoadStitch();
+    return;
+  }
   const file = _npyCurrentFile;
   const subdir = _npySubdir;
   const idx = _npyFileTypeCache === 'stack'
@@ -6857,8 +7013,9 @@ async function npyAutoAdjust() {
   npyReloadCurrent();
 }
 function npyReloadCurrent() {
-  if(!_npyCurrentFile) return;
+  if(!_npyCurrentFile && !_npyShowingStitch) return;
   if(_npyPlaying) npyPlayStop(false);
+  if(_npyShowingStitch) { npyLoadStitch(); return; }
   if(_npyShowingStack) { _npyRenderStack(); return; }
   if(_npyShowingMerge) { _npyDoMerge(); return; }
   if(_npyFileTypeCache === 'stack') {
@@ -7350,19 +7507,35 @@ function _npyTriggerDownload(filename) {
   document.body.removeChild(a);
 }
 
+function _npyMeasureExport() {
+  if(!_npyMeasureFractions) return null;
+  return {
+    x1: _npyMeasureFractions.x1,
+    y1: _npyMeasureFractions.y1,
+    x2: _npyMeasureFractions.x2,
+    y2: _npyMeasureFractions.y2,
+    label: _npyMeasureFractions.label,
+  };
+}
+
 async function npyExportImage() {
-  if(!_npyCurrentFile) return;
+  if(!_npyCurrentFile && !_npyShowingStitch) return;
   const status = document.getElementById("npyExportStatus");
   status.textContent = 'Exporting PNG...';
 
   const ft = _npyFileTypeCache;
   let r;
-  if(_npyShowingMerge) {
+  const bcg = _npyBcgValues();
+  const measure = _npyMeasureExport();
+  if(_npyShowingStitch) {
+    r = await api("cam_export_stitch", _npyStitchFiles, _npySubdir,
+                  bcg.brightness, bcg.contrast, bcg.gamma,
+                  _npyDisplayMin, _npyDisplayMax, measure);
+  } else if(_npyShowingMerge) {
     const gamma = parseInt(document.getElementById("npyMergeGamma").value) / 100.0;
     r = await api('cam_export_merge_image', _npyCurrentFile, _npyMergeWeights,
-                   gamma, _npySubdir);
+                   gamma, _npySubdir, measure);
   } else {
-    const bcg = _npyBcgValues();
     let frameIdx = 0;
     if(ft === 'stack') {
       frameIdx = parseInt(document.getElementById("npyChannelSelect").value) || 0;
@@ -7371,7 +7544,7 @@ async function npyExportImage() {
     }
     r = await api('cam_export_image', _npyCurrentFile, frameIdx,
                    bcg.brightness, bcg.contrast, bcg.gamma, _npySubdir,
-                   _npyDisplayMin, _npyDisplayMax);
+                   _npyDisplayMin, _npyDisplayMax, measure);
   }
 
   if(r.error) { status.textContent = r.error; return; }

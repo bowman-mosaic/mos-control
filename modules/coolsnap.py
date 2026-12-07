@@ -17,6 +17,7 @@ Provides:
 from modules._api import expose, push_event
 from modules import pvcam_raw as pvc
 from modules.image_levels import estimate_display_levels, smooth_display_levels
+import logging
 import threading
 import numpy as np
 import base64
@@ -151,6 +152,9 @@ _CAMERA_PIXEL_PITCH_UM = 6.45
 
 class CamError(Exception):
     """Raised when a camera operation fails."""
+
+
+_log = logging.getLogger(__name__)
 
 
 # ── Helpers ──────────────────────────────────────────────────────────────────
@@ -599,25 +603,293 @@ def mosaic_step_nm(sensor_pixels, um_per_pixel_1x, overlap):
     return int(round(fov_um * (1.0 - shared) * 1000.0))
 
 
+def _mosaic_axis_offset(index, count):
+    """Tile-center offset along one axis, in units of the mosaic step.
+
+    Odd sizes put a tile on the current field (0). Even sizes put the
+    corner of the four middle tiles on the current field (±0.5, ±1.5, …).
+    """
+    value = index - (count - 1) / 2.0
+    if value == int(value):
+        return int(value)
+    return value
+
+
 def mosaic_tile_offsets(cols=3, rows=3):
     """Serpentine ``(col, row)`` offsets centered on the current field.
 
     ``+col`` is stage +X (jog right) and ``+row`` is stage +Y (jog up).
-    A 3×3 starts at the upper-left tile and snakes across each row.
+    The grid starts at the upper-left tile and snakes across each row.
     """
     cols = int(cols)
     rows = int(rows)
     if cols < 1 or rows < 1:
         raise ValueError("Mosaic size must be at least 1×1")
-    col0 = -(cols // 2)
-    row0 = rows // 2
     tiles = []
     for r in range(rows):
-        row = row0 - r
+        row = _mosaic_axis_offset(rows - 1 - r, rows)
         col_order = range(cols) if r % 2 == 0 else range(cols - 1, -1, -1)
         for c in col_order:
-            tiles.append((col0 + c, row))
+            tiles.append((_mosaic_axis_offset(c, cols), row))
     return tiles
+
+
+# This CoolSNAP is mirrored vs the stage: jogging right (+col) brings
+# new sample in from the left of the frame, jogging up (+row) from the bottom.
+_MOSAIC_SIGN_X = -1
+_MOSAIC_SIGN_Y = 1
+# Overlap registration may nudge a tile, but not far enough to swap neighbors.
+_MOSAIC_MAX_SHIFT_PX = 12
+_MOSAIC_SHIFT_MIN_PEAK = 0.12
+
+
+def _mosaic_step_px(pixels, step_nm, frame_nm):
+    step = float(step_nm or 0)
+    full = float(frame_nm or 0)
+    if pixels <= 0 or step <= 0 or full <= 0:
+        return int(pixels)
+    return max(1, min(int(pixels), int(round(pixels * step / full))))
+
+
+def _mosaic_grid_positions(cols, rows, step_x, step_y):
+    xs = [float(c) * _MOSAIC_SIGN_X * step_x for c in cols]
+    ys = [float(r) * _MOSAIC_SIGN_Y * step_y for r in rows]
+    min_x, min_y = min(xs), min(ys)
+    return [(int(round(y - min_y)), int(round(x - min_x))) for y, x in zip(ys, xs)]
+
+
+def _mosaic_neighbors(cols, rows):
+    pairs = []
+    for i, (ci, ri) in enumerate(zip(cols, rows)):
+        for j, (cj, rj) in enumerate(zip(cols, rows)):
+            if j <= i:
+                continue
+            if abs(ri - rj) < 1e-6 and abs(abs(ci - cj) - 1) < 1e-6:
+                pairs.append((i, j))
+            elif abs(ci - cj) < 1e-6 and abs(abs(ri - rj) - 1) < 1e-6:
+                pairs.append((i, j))
+    return pairs
+
+
+def _mosaic_overlap_patches(img_a, pos_a, img_b, pos_b):
+    ha, wa = img_a.shape
+    hb, wb = img_b.shape
+    ya, xa = pos_a
+    yb, xb = pos_b
+    y0, x0 = max(ya, yb), max(xa, xb)
+    y1, x1 = min(ya + ha, yb + hb), min(xa + wa, xb + wb)
+    if y1 - y0 < 16 or x1 - x0 < 16:
+        return None
+    return (
+        img_a[y0 - ya:y1 - ya, x0 - xa:x1 - xa],
+        img_b[y0 - yb:y1 - yb, x0 - xb:x1 - xb],
+    )
+
+
+def _box_highpass(img):
+    img = np.asarray(img, dtype=np.float64)
+    h, w = img.shape
+    k = max(3, min(h, w) // 5)
+    if k % 2 == 0:
+        k += 1
+    if k >= min(h, w):
+        return img - float(img.mean())
+    pad = k // 2
+    padded = np.pad(img, pad, mode="edge")
+    csum = np.pad(np.cumsum(np.cumsum(padded, 0), 1), ((1, 0), (1, 0)))
+    blur = (
+        csum[k:k + h, k:k + w]
+        - csum[:h, k:k + w]
+        - csum[k:k + h, :w]
+        + csum[:h, :w]
+    ) / (k * k)
+    return img - blur
+
+
+def _ncc(a, b):
+    a = a - float(a.mean())
+    b = b - float(b.mean())
+    denom = np.sqrt(np.sum(a * a) * np.sum(b * b))
+    if not np.isfinite(denom) or denom < 1e-6:
+        return 0.0
+    return float(np.sum(a * b) / denom)
+
+
+def _phase_shift_limited(a, b, limit):
+    """Return ``(dy, dx, score)`` so ``b`` is ``a`` rolled by that shift.
+
+    Only shifts inside ``±limit`` pixels are considered, and only when that
+    shift matches the overlap better than leaving it on the grid.
+    """
+    a = np.asarray(a, dtype=np.float64)
+    b = np.asarray(b, dtype=np.float64)
+    if a.shape != b.shape:
+        return None
+    limit = int(limit)
+    if min(a.shape) < 16 or limit < 1:
+        return None
+    factor = 2 if max(a.shape) > 400 else 1
+    if limit // factor < 2:
+        factor = 1
+    if factor > 1:
+        a = a[::factor, ::factor]
+        b = b[::factor, ::factor]
+        limit = max(1, limit // factor)
+    a = _box_highpass(a)
+    b = _box_highpass(b)
+    h, w = a.shape
+    limit = min(limit, (min(h, w) - 8) // 2)
+    if limit < 1:
+        return None
+    ref = a[limit:-limit, limit:-limit]
+    zero = _ncc(ref, b[limit:-limit, limit:-limit])
+    best = zero
+    iy = ix = 0
+    step = 1 if limit <= 12 else 2
+    for dy in range(-limit, limit + 1, step):
+        for dx in range(-limit, limit + 1, step):
+            score = _ncc(
+                ref,
+                b[limit + dy:limit + dy + ref.shape[0],
+                  limit + dx:limit + dx + ref.shape[1]],
+            )
+            if score > best:
+                best = score
+                iy, ix = dy, dx
+    on_edge = abs(iy) >= limit or abs(ix) >= limit
+    if on_edge or best < zero + 0.08 or best < _MOSAIC_SHIFT_MIN_PEAK:
+        return None
+    return iy * factor, ix * factor, best
+
+
+def _mosaic_refine_positions(frames, cols, rows, guess, limit):
+    """Nudge grid positions using overlap matches inside ``±limit`` pixels."""
+    n = len(frames)
+    if n < 2:
+        return list(guess)
+    constraints = []
+    for i, j in _mosaic_neighbors(cols, rows):
+        patches = _mosaic_overlap_patches(frames[i], guess[i], frames[j], guess[j])
+        if patches is None:
+            continue
+        measured = _phase_shift_limited(patches[0], patches[1], limit)
+        if measured is None:
+            continue
+        dy, dx, peak = measured
+        if peak < _MOSAIC_SHIFT_MIN_PEAK:
+            continue
+        yi, xi = guess[i]
+        yj, xj = guess[j]
+        constraints.append((i, j, (yj - yi) - dy, (xj - xi) - dx, peak))
+    if not constraints:
+        return list(guess)
+
+    origin = 0
+    idx = [k for k in range(n) if k != origin]
+    imap = {k: t for t, k in enumerate(idx)}
+    m = len(idx)
+    rows_m = []
+    by = []
+    bx = []
+
+    def _add(i, j, dy, dx, weight):
+        row = np.zeros(m)
+        if i != origin:
+            row[imap[i]] -= weight
+        if j != origin:
+            row[imap[j]] += weight
+        rows_m.append(row)
+        by.append(weight * dy)
+        bx.append(weight * dx)
+
+    gy0, gx0 = guess[origin]
+    for k in idx:
+        gy, gx = guess[k]
+        _add(origin, k, gy - gy0, gx - gx0, 1.0)
+    for i, j, dy, dx, peak in constraints:
+        _add(i, j, dy, dx, 8.0 * float(peak))
+    A = np.vstack(rows_m)
+    yhat = np.linalg.lstsq(A, np.asarray(by, dtype=np.float64), rcond=None)[0]
+    xhat = np.linalg.lstsq(A, np.asarray(bx, dtype=np.float64), rcond=None)[0]
+    solved = [(0, 0)] * n
+    solved[origin] = guess[origin]
+    for k, t in imap.items():
+        solved[k] = (int(round(gy0 + yhat[t])), int(round(gx0 + xhat[t])))
+    clamped = []
+    for (y, x), (gy, gx) in zip(solved, guess):
+        y = int(gy + max(-limit, min(limit, y - gy)))
+        x = int(gx + max(-limit, min(limit, x - gx)))
+        clamped.append((y, x))
+    return clamped
+
+
+def stitch_mosaic_tiles(tiles):
+    """Paste tiles onto the recorded N×N grid and average overlaps.
+
+    Each TIFF already stores its ``col``/``row``. Placement follows that
+    grid, with this camera's axes: ``+col`` is left, ``+row`` is bottom.
+    Neighbor overlaps may then nudge a tile by at most
+    ``_MOSAIC_MAX_SHIFT_PX`` pixels.
+    """
+    prepared = []
+    for image, meta in tiles:
+        frame = np.asarray(image)
+        if frame.ndim != 2:
+            raise ValueError("Mosaic tiles must be single frames")
+        if not isinstance(meta, dict):
+            raise ValueError("Mosaic tile is missing its grid position")
+        prepared.append((frame, meta))
+    if not prepared:
+        raise ValueError("No mosaic tiles")
+    height, width = prepared[0][0].shape
+    frames = []
+    cols = []
+    rows = []
+    for frame, meta in prepared:
+        if frame.shape != (height, width):
+            continue
+        frames.append(frame)
+        cols.append(float(meta["col"]))
+        rows.append(float(meta["row"]))
+    if not frames:
+        raise ValueError("No mosaic tiles")
+    ref = prepared[0][1]
+    step_x = _mosaic_step_px(width, ref.get("step_x_nm"), ref.get("frame_x_nm"))
+    step_y = _mosaic_step_px(height, ref.get("step_y_nm"), ref.get("frame_y_nm"))
+    guess = _mosaic_grid_positions(cols, rows, step_x, step_y)
+    positions = _mosaic_refine_positions(
+        frames, cols, rows, guess, _MOSAIC_MAX_SHIFT_PX)
+    min_y = min(y for y, _ in positions)
+    min_x = min(x for _, x in positions)
+    positions = [(y - min_y, x - min_x) for y, x in positions]
+    out_h = int(max(y + height for y, _ in positions))
+    out_w = int(max(x + width for _, x in positions))
+
+    total = np.zeros((out_h, out_w), np.float64)
+    weight = np.zeros((out_h, out_w), np.float64)
+    for frame, (y, x) in zip(frames, positions):
+        total[y:y + height, x:x + width] += frame
+        weight[y:y + height, x:x + width] += 1
+    stitched = np.zeros((out_h, out_w), np.uint16)
+    covered = weight > 0
+    stitched[covered] = np.clip(
+        np.rint(total[covered] / weight[covered]), 0, 65535
+    ).astype(np.uint16)
+    return stitched
+
+
+def mosaic_frame_nm(sensor_w, sensor_h, um_per_pixel_1x):
+    """Sample-plane width and height of one full camera frame, in nanometers.
+
+    Binning cancels: a 2×2 image has half the pixels and twice the mm/px.
+    """
+    um = float(um_per_pixel_1x)
+    if not (sensor_w > 0 and sensor_h > 0 and um > 0):
+        raise ValueError("Sensor size and µm/pixel must be positive")
+    return (
+        int(round(float(sensor_w) * um * 1000.0)),
+        int(round(float(sensor_h) * um * 1000.0)),
+    )
 
 
 def _capture_scale_metadata(objective=None, binning=None, z_nm=None):
@@ -808,33 +1080,71 @@ def _match_stack_channel_index(channels, identity, fallback=0):
 
 # ── Connection ───────────────────────────────────────────────────────────────
 
+def _release_pvc_session(handle):
+    """Release an active or partially opened session. Caller holds _lock."""
+    global _pvc_initialized
+    try:
+        if handle is not None:
+            pvc.cam_close(handle)
+    finally:
+        if _pvc_initialized:
+            pvc.uninit()
+            _pvc_initialized = False
+
+
 def connect():
+    """Return the first frame from a new, verified session, or None if already open."""
     global _hcam, _pvc_initialized, _sensor_w, _sensor_h, _bit_depth, _cam_name_str
     with _lock:
         if _hcam is not None:
-            return  # already open — nothing to do
-        # Always do a full uninit/init cycle to reset the PVCAM SDK and
-        # FireWire interface — this is what Micro-Manager does and it clears
-        # stale camera states left over from crashes or forced shutdowns.
-        if _pvc_initialized:
             try:
-                pvc.uninit()
+                pvc.sensor_size(_hcam)
+                return
             except Exception:
-                pass
-            _pvc_initialized = False
-        pvc.init()
-        _pvc_initialized = True
-        n = pvc.cam_count()
-        if n < 1:
-            raise CamError("No PVCAM cameras found")
-        name = pvc.cam_name(0)
-        _hcam = pvc.cam_open(name)
-        _sensor_w, _sensor_h = pvc.sensor_size(_hcam)
-        _bit_depth = pvc.bit_depth(_hcam)
-        try:
-            _cam_name_str = pvc.chip_name(_hcam)
-        except Exception:
-            _cam_name_str = name
+                _log.info("Camera handle is dead after unplug; reopening")
+                try:
+                    _release_pvc_session(_hcam)
+                except Exception:
+                    _log.warning("Error releasing stale camera session", exc_info=True)
+                _hcam = None
+        if _pvc_initialized:
+            _release_pvc_session(None)
+        retry_readout = False
+        for attempt in range(2):
+            handle = None
+            try:
+                pvc.init()
+                _pvc_initialized = True
+                if pvc.cam_count() < 1:
+                    raise CamError("No PVCAM cameras found")
+                name = pvc.cam_name(0)
+                handle = pvc.cam_open(name)
+                pvc.prime_camera(handle)
+                width, height = pvc.sensor_size(handle)
+                depth = pvc.bit_depth(handle)
+                try:
+                    chip = pvc.chip_name(handle)
+                except RuntimeError:
+                    chip = name
+                # Exercise the same continuous-readout path used by Snap and Live.
+                # The probe is not saved and does not change the user's exposure.
+                exposure, binning = min(_exposure_ms, 100), _binning[0]
+                if retry_readout:
+                    try:
+                        pvc.prime_with_sequence(handle, exposure, binning)
+                    except (RuntimeError, TimeoutError) as err:
+                        _log.warning("Single-exposure warmup unavailable: %s", err)
+                retry_readout = True
+                frame = _single_frame(handle, width, height, exposure, binning, timeout_s=5)
+            except Exception as exc:
+                _release_pvc_session(handle)
+                if attempt:
+                    raise CamError(f"CoolSNAP startup failed after retry: {exc}") from exc
+                _log.warning("CoolSNAP startup failed (%s); reopening PVCAM", exc)
+                continue
+            _sensor_w, _sensor_h, _bit_depth, _cam_name_str = width, height, depth, chip
+            _hcam = handle  # Publish only after a frame was actually delivered.
+            return frame
 
 
 def disconnect():
@@ -894,6 +1204,7 @@ def set_binning(b):
     if b not in (1, 2, 4, 8):
         raise CamError(f"Binning must be 1, 2, 4, or 8 (got {b})")
     _binning = (b, b)
+    _live_exposure_changed.set()
     if _disp_mode == "auto":
         _reset_auto_level_state()
 
@@ -904,29 +1215,29 @@ def get_binning():
 
 # ── Snap (single frame) ─────────────────────────────────────────────────────
 
-def snap():
-    """Capture a single frame via continuous-mode poll.
+def _single_frame(handle, width, height, exposure_ms, binning, timeout_s):
+    """Read one uint16 image using the CoolSNAP's continuous FireWire path."""
+    frame_bytes = pvc.setup_cont(handle, exposure_ms, binning)
+    if not width or not height or frame_bytes < (width // binning) * (height // binning) * 2:
+        raise CamError(f"Invalid PVCAM frame size: {frame_bytes} bytes for {width}×{height}")
+    buf_size = 2 * frame_bytes
+    buf = (pvc.uns16 * (buf_size // 2))()
+    try:
+        pvc.start_cont(handle, buf, buf_size)
+        frame = pvc.poll_frame_numpy(handle, width, height, binning, timeout_s=timeout_s)
+    except Exception:
+        pvc.abort_quiet(handle)
+        raise
+    pvc.abort(handle)
+    return frame
 
-    We use setup_cont + poll rather than setup_seq because the CoolSNAP EZ
-    (FireWire) is more reliable in continuous mode with short polling.
-    """
-    if _hcam is None:
-        raise CamError("Camera not connected")
+
+def snap():
     with _lock:
-        import ctypes
-        frame_bytes = pvc.setup_cont(_hcam, _exposure_ms, _binning[0])
-        n_frames = 2
-        buf = (pvc.uns16 * (frame_bytes * n_frames // 2))()
-        pvc.start_cont(_hcam, buf, frame_bytes * n_frames)
-        try:
-            frame = pvc.poll_frame_numpy(
-                _hcam, _sensor_w, _sensor_h, _binning[0], timeout_s=10,
-            )
-            return frame
-        except TimeoutError:
-            raise CamError("Snap timed out (10s) — no frame received")
-        finally:
-            pvc.abort(_hcam)
+        if _hcam is None:
+            raise CamError("Camera not connected")
+        return _single_frame(_hcam, _sensor_w, _sensor_h, _exposure_ms, _binning[0],
+                             timeout_s=max(10, _exposure_ms / 1000 + 3))
 
 
 def snap_and_save():
@@ -971,64 +1282,52 @@ def _live_loop():
     global _latest_jpeg, _live_fps, _circ_buf, _circ_buf_size
     global _latest_raw_frame, _latest_raw_frame_seq
     try:
-        with _lock:
-            frame_bytes = pvc.setup_cont(_hcam, _exposure_ms, _binning[0])
-            n_circ = 2
-            _circ_buf_size = frame_bytes * n_circ
-            _circ_buf = (pvc.uns16 * (_circ_buf_size // 2))()
-            pvc.start_cont(_hcam, _circ_buf, _circ_buf_size)
-
+        _live_exposure_changed.set()  # Start and reconfigure through the same path.
         t0 = time.monotonic()
         frames_count = 0
-
+        _live_fps = 0.0
         while not _live_stop.is_set():
             if _live_exposure_changed.is_set():
                 _live_exposure_changed.clear()
-                try:
-                    with _lock:
-                        pvc.abort(_hcam)
-                        frame_bytes = pvc.setup_cont(_hcam, _exposure_ms, _binning[0])
-                        n_circ = 2
-                        _circ_buf_size = frame_bytes * n_circ
-                        _circ_buf = (pvc.uns16 * (_circ_buf_size // 2))()
-                        pvc.start_cont(_hcam, _circ_buf, _circ_buf_size)
-                except Exception:
-                    if _live_stop.is_set():
-                        break
-                    time.sleep(0.01)
-                    continue
+                with _lock:
+                    exposure, binning = _exposure_ms, _binning[0]
+                    frame_bytes = pvc.setup_cont(_hcam, exposure, binning)
+                    _circ_buf_size = frame_bytes * 2
+                    _circ_buf = (pvc.uns16 * (_circ_buf_size // 2))()
+                    pvc.start_cont(_hcam, _circ_buf, _circ_buf_size)
+                idle_since = time.monotonic()
+                wait_s = max(5.0, exposure / 1000.0 * 3 + 1)
 
-            try:
-                status, _, _ = pvc.check_cont_status(_hcam)
-                if status >= pvc.FRAME_AVAILABLE:
-                    ptr = pvc.get_latest_frame(_hcam)
-                    frame = pvc.frame_to_numpy(
-                        ptr, _sensor_w, _sensor_h, _binning[0],
-                    )
-                    frames_count += 1
-                    elapsed = time.monotonic() - t0
-                    if elapsed > 0:
-                        _live_fps = frames_count / elapsed
-                    if elapsed > 2.0:
-                        t0 = time.monotonic()
-                        frames_count = 0
+            status, arrived, count = pvc.check_cont_status(_hcam)
+            if not pvc.frame_available(status):
+                if time.monotonic() - idle_since > wait_s:
+                    raise CamError(f"No live frame within {wait_s:g}s "
+                                   f"(status={status}, bytes={arrived}, buffers={count})")
+                time.sleep(0.002)
+                continue
+            ptr = pvc.get_latest_frame(_hcam)
+            frame = pvc.frame_to_numpy(ptr, _sensor_w, _sensor_h, binning)
+            idle_since = time.monotonic()
+            frames_count += 1
+            elapsed = idle_since - t0
+            if elapsed > 0:
+                _live_fps = frames_count / elapsed
+            if elapsed > 2.0:
+                t0 = idle_since
+                frames_count = 0
 
-                    with _raw_frame_condition:
-                        _latest_raw_frame = frame.copy()
-                        _latest_raw_frame_seq += 1
-                        _raw_frame_condition.notify_all()
-                    jpeg = _frame_to_jpeg_bytes(
-                        frame, quality=75, max_dim=_LIVE_PREVIEW_DIM,
-                    )
-                    with _frame_lock:
-                        _latest_jpeg = jpeg
-                    _frame_event.set()
-                else:
-                    time.sleep(0.002)
-            except Exception:
-                if _live_stop.is_set():
-                    break
-                time.sleep(0.01)
+            with _raw_frame_condition:
+                _latest_raw_frame = frame.copy()
+                _latest_raw_frame_seq += 1
+                _raw_frame_condition.notify_all()
+            jpeg = _frame_to_jpeg_bytes(frame, quality=75, max_dim=_LIVE_PREVIEW_DIM)
+            with _frame_lock:
+                _latest_jpeg = jpeg
+            _frame_event.set()
+    except Exception as exc:
+        if not _live_stop.is_set():
+            _log.exception("Live view stopped")
+            push_event("onCamStatus", "error", f"Live view stopped: {exc}")
     finally:
         try:
             with _lock:
@@ -1036,6 +1335,7 @@ def _live_loop():
         except Exception:
             pass
         _circ_buf = None
+        _live_fps = 0.0
         with _frame_lock:
             _latest_jpeg = None
         _frame_event.set()
@@ -1096,23 +1396,20 @@ def record_video(num_frames=100, duration_sec=None, fps=None):
             else:
                 if collected >= num_frames:
                     break
-            try:
-                status, _, _ = pvc.check_cont_status(_hcam)
-                if status >= pvc.FRAME_AVAILABLE:
-                    now = time.monotonic()
-                    if frame_interval and now < next_frame_time:
-                        time.sleep(max(0, next_frame_time - now))
-                    ptr = pvc.get_latest_frame(_hcam)
-                    frame = pvc.frame_to_numpy(
-                        ptr, _sensor_w, _sensor_h, _binning[0],
-                    )
-                    frames.append(frame)
-                    collected += 1
-                    if frame_interval:
-                        next_frame_time = t0 + collected * frame_interval
-                else:
-                    time.sleep(0.001)
-            except Exception:
+            status, _, _ = pvc.check_cont_status(_hcam)
+            if pvc.frame_available(status):
+                now = time.monotonic()
+                if frame_interval and now < next_frame_time:
+                    time.sleep(max(0, next_frame_time - now))
+                ptr = pvc.get_latest_frame(_hcam)
+                frame = pvc.frame_to_numpy(
+                    ptr, _sensor_w, _sensor_h, _binning[0],
+                )
+                frames.append(frame)
+                collected += 1
+                if frame_interval:
+                    next_frame_time = t0 + collected * frame_interval
+            else:
                 time.sleep(0.001)
     finally:
         with _lock:
@@ -1519,9 +1816,10 @@ def _wrap(fn, *args, **kwargs):
 @expose
 def cam_connect():
     try:
-        connect()
+        frame = connect()
         info = get_camera_info()
-        return {"ok": True, "name": info["name"],
+        return {"ok": True, "image": _frame_to_base64(frame) if frame is not None else None,
+                "name": info["name"],
                 "sensor": info["sensor_size"], "bit_depth": info["bit_depth"]}
     except Exception as e:
         return {"error": str(e)}
@@ -1755,7 +2053,8 @@ def capture_mosaic(cols=3, rows=3, overlap=0.1):
 
     Each tile is one camera field, stepped by the calibrated sample-plane
     scale. ``overlap`` is the fraction of that field shared with the next
-    tile. The current XY position is the center tile.
+    tile. Odd grids put a tile on the current XY position. Even grids put
+    the corner of the four middle tiles there.
     """
     import modules.nikon_ti as ti
 
@@ -1764,13 +2063,16 @@ def capture_mosaic(cols=3, rows=3, overlap=0.1):
     if not ti.is_connected():
         raise CamError("Microscope not connected")
     cols, rows = int(cols), int(rows)
-    if cols != 3 or rows != 3:
-        raise CamError("Only a 3×3 mosaic is supported")
+    if cols != rows:
+        raise CamError("Mosaic must be square")
+    if cols < 2 or cols > 9:
+        raise CamError("Mosaic size must be from 2×2 to 9×9")
 
     scale = _capture_scale_metadata()
     um_per_pixel = scale.get("um_per_pixel_1x")
     if not um_per_pixel:
         raise CamError("Current objective has no mm/px scale")
+    frame_x, frame_y = mosaic_frame_nm(_sensor_w, _sensor_h, um_per_pixel)
     step_x = mosaic_step_nm(_sensor_w, um_per_pixel, overlap)
     step_y = mosaic_step_nm(_sensor_h, um_per_pixel, overlap)
     if step_x <= 0 or step_y <= 0:
@@ -1786,13 +2088,19 @@ def capture_mosaic(cols=3, rows=3, overlap=0.1):
     _mosaic_cancel.clear()
     saved = []
     cancelled = False
+    pos_x, pos_y = origin_x, origin_y
     try:
         for index, (col, row) in enumerate(tiles, start=1):
             if _mosaic_cancel.is_set():
                 cancelled = True
                 break
-            ti.x_move_absolute(origin_x + col * step_x)
-            ti.y_move_absolute(origin_y + row * step_y)
+            target_x = origin_x + int(round(col * step_x))
+            target_y = origin_y + int(round(row * step_y))
+            # Relative moves are the same command the jog buttons use.
+            # Absolute X moves are rejected by this stage.
+            ti.x_move_relative(target_x - pos_x)
+            ti.y_move_relative(target_y - pos_y)
+            pos_x, pos_y = target_x, target_y
             time.sleep(_MOSAIC_SETTLE_S)
             frame_scale = dict(_capture_scale_metadata())
             frame_scale["mosaic"] = {
@@ -1803,6 +2111,8 @@ def capture_mosaic(cols=3, rows=3, overlap=0.1):
                 "index": index,
                 "step_x_nm": step_x,
                 "step_y_nm": step_y,
+                "frame_x_nm": frame_x,
+                "frame_y_nm": frame_y,
                 "origin_x_nm": origin_x,
                 "origin_y_nm": origin_y,
             }
@@ -1820,13 +2130,15 @@ def capture_mosaic(cols=3, rows=3, overlap=0.1):
             "cancelled": cancelled,
             "step_x_nm": step_x,
             "step_y_nm": step_y,
+            "frame_x_nm": frame_x,
+            "frame_y_nm": frame_y,
             "origin_x_nm": origin_x,
             "origin_y_nm": origin_y,
         }
     finally:
         try:
-            ti.x_move_absolute(origin_x)
-            ti.y_move_absolute(origin_y)
+            ti.x_move_relative(origin_x - pos_x)
+            ti.y_move_relative(origin_y - pos_y)
         except Exception:
             pass
         if was_live:
@@ -1845,7 +2157,7 @@ def cam_mosaic_cancel():
 
 @expose
 def cam_capture_mosaic(cols=3, rows=3, overlap=0.1):
-    """Capture a 3×3 mosaic centered on the current stage position."""
+    """Capture an N×N mosaic centered on the current stage position."""
     try:
         return {"ok": True, **capture_mosaic(cols, rows, overlap)}
     except Exception as e:
@@ -2334,6 +2646,128 @@ def cam_npy_merge(filename, weights=None, gamma=1.0, subdir=None, ranges=None):
     }
 
 
+def _capture_folder(subdir):
+    base = os.path.normpath(_base_save_dir)
+    if not subdir:
+        return base
+    folder = os.path.normpath(os.path.join(base, subdir))
+    if os.path.commonpath([base, folder]) != base:
+        raise CamError("Invalid folder")
+    return folder
+
+
+def _stitch_named_tiles(filenames, subdir=None):
+    """Load mosaic TIFFs and return ``(stitched, scale, color)``."""
+    if isinstance(filenames, str):
+        filenames = [filenames]
+    if not filenames:
+        raise CamError("No mosaic tiles")
+    folder = _capture_folder(subdir)
+    tiles = []
+    scale = None
+    color = "none"
+    for name in filenames:
+        safe = os.path.basename(str(name))
+        path = os.path.join(folder, safe)
+        if not os.path.isfile(path):
+            raise CamError(f"File not found: {safe}")
+        frame = tifffile.imread(path)
+        if frame.ndim == 3:
+            frame = frame[0]
+        entry = _get_capture_entry(path)
+        tile_scale = entry.get("scale") if isinstance(entry, dict) else None
+        mosaic = tile_scale.get("mosaic") if isinstance(tile_scale, dict) else None
+        if not isinstance(mosaic, dict) or "col" not in mosaic or "row" not in mosaic:
+            raise CamError(f"{safe} is not a mosaic tile")
+        if scale is None and isinstance(tile_scale, dict):
+            scale = tile_scale
+            color = entry.get("color", "none")
+        tiles.append((frame, mosaic))
+    return stitch_mosaic_tiles(tiles), scale, color
+
+
+def _histogram_payload(frame, bins=256):
+    bins = int(bins)
+    flat = np.asarray(frame).ravel()
+    sub = flat[::max(1, flat.size // 100000)]
+    data_min, data_max = int(sub.min()), int(sub.max())
+    if data_max <= data_min:
+        data_max = data_min + 1
+    hist, _ = np.histogram(sub, bins=bins, range=(data_min, data_max))
+    return {"hist": hist.tolist(), "min": data_min, "max": data_max}
+
+
+@expose
+def cam_stitch_preview(filenames, subdir=None, brightness=0, contrast=100,
+                       gamma=1.0, display_min=None, display_max=None):
+    """Return one JPEG of a mosaic stitched from its tile files."""
+    try:
+        frame, frame_scale, frame_color = _stitch_named_tiles(filenames, subdir)
+    except Exception as e:
+        return {"error": str(e)}
+    dmin = float(display_min) if display_min is not None else None
+    dmax = float(display_max) if display_max is not None else None
+    u8, used_lo, used_hi = _apply_bcg(
+        frame, float(brightness), float(contrast), float(gamma), max_dim=1200,
+        display_min=dmin, display_max=dmax,
+        pseudo_color=_PSEUDO_COLOR_MAP.get(frame_color),
+    )
+    quality = 90
+    if _HAS_CV2:
+        encoded = u8
+        if encoded.ndim == 3:
+            encoded = cv2.cvtColor(encoded, cv2.COLOR_RGB2BGR)
+        ok, buf = cv2.imencode(".jpg", encoded, [cv2.IMWRITE_JPEG_QUALITY, quality])
+        if not ok:
+            return {"error": "Could not encode the stitched mosaic"}
+        b64 = base64.b64encode(buf.tobytes()).decode("ascii")
+    elif _HAS_PIL:
+        pil_mode = "RGB" if u8.ndim == 3 else "L"
+        img = _PILImage.fromarray(u8, mode=pil_mode)
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG", quality=quality)
+        b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+    else:
+        return {"error": "No image library available"}
+    result = {
+        "image": b64,
+        "width": int(frame.shape[1]),
+        "height": int(frame.shape[0]),
+        "n_frames": 1,
+        "frame_idx": 0,
+        "color": frame_color,
+        "display_min": used_lo,
+        "display_max": used_hi,
+        "tiles": len(filenames) if not isinstance(filenames, str) else 1,
+        **_histogram_payload(frame),
+    }
+    if frame_scale:
+        result["scale"] = frame_scale
+    return result
+
+
+@expose
+def cam_export_stitch(filenames, subdir=None, brightness=0, contrast=100,
+                      gamma=1.0, display_min=None, display_max=None,
+                      measure=None):
+    """Save the stitched mosaic as a PNG."""
+    try:
+        frame, _, frame_color = _stitch_named_tiles(filenames, subdir)
+    except Exception as e:
+        return {"error": str(e)}
+    rgb, _, _ = _render_frame_rgb(
+        frame, frame_color, brightness, contrast, gamma,
+        display_min=display_min, display_max=display_max,
+    )
+    rgb = draw_measure_overlay(rgb, measure)
+    _ensure_exports_dir()
+    out_name = "mosaic_stitch.png"
+    out_path = os.path.join(_EXPORTS_DIR, out_name)
+    if not _save_rgb_png(out_path, rgb):
+        return {"error": "No image library available (cv2 or PIL required)"}
+    return {"ok": True, "filename": out_name}
+
+
 @expose
 def cam_npy_preview(filename, frame_idx=0, brightness=0, contrast=100, gamma=1.0,
                     subdir=None, display_min=None, display_max=None):
@@ -2571,6 +3005,73 @@ def _ensure_exports_dir():
     os.makedirs(_EXPORTS_DIR, exist_ok=True)
 
 
+def draw_measure_overlay(rgb, measure):
+    """Burn a two-point measurement onto an RGB image."""
+    if not isinstance(measure, dict) or rgb is None or rgb.ndim != 3:
+        return rgb
+    try:
+        x1 = float(measure["x1"])
+        y1 = float(measure["y1"])
+        x2 = float(measure["x2"])
+        y2 = float(measure["y2"])
+    except (KeyError, TypeError, ValueError):
+        return rgb
+    h, w = rgb.shape[:2]
+    if h < 2 or w < 2:
+        return rgb
+    p1 = (int(round(x1 * (w - 1))), int(round(y1 * (h - 1))))
+    p2 = (int(round(x2 * (w - 1))), int(round(y2 * (h - 1))))
+    label = str(measure.get("label") or "")
+    thickness = max(2, int(round(min(h, w) / 500)))
+    radius = max(4, thickness * 2)
+    yellow = (251, 191, 36)
+    black = (20, 16, 8)
+    out = np.ascontiguousarray(rgb.copy())
+    if _HAS_CV2:
+        cv2.line(out, p1, p2, black, thickness + 2, cv2.LINE_AA)
+        cv2.line(out, p1, p2, yellow, thickness, cv2.LINE_AA)
+        for point in (p1, p2):
+            cv2.circle(out, point, radius, black, -1, cv2.LINE_AA)
+            cv2.circle(out, point, max(1, radius - 1), yellow, -1, cv2.LINE_AA)
+        if label:
+            font = cv2.FONT_HERSHEY_SIMPLEX
+            scale = max(0.5, min(h, w) / 700.0)
+            (tw, th), _ = cv2.getTextSize(label, font, scale, max(1, thickness))
+            tx = int((p1[0] + p2[0]) / 2 - tw / 2)
+            ty = int((p1[1] + p2[1]) / 2 - max(12, thickness * 6))
+            cv2.putText(out, label, (tx, ty), font, scale, black,
+                        thickness + 2, cv2.LINE_AA)
+            cv2.putText(out, label, (tx, ty), font, scale, yellow,
+                        max(1, thickness), cv2.LINE_AA)
+        return out
+    if _HAS_PIL:
+        from PIL import ImageDraw
+        img = _PILImage.fromarray(out, mode="RGB")
+        draw = ImageDraw.Draw(img)
+        draw.line([p1, p2], fill=black, width=thickness + 2)
+        draw.line([p1, p2], fill=yellow, width=max(1, thickness))
+        for point in (p1, p2):
+            box = [point[0] - radius, point[1] - radius,
+                   point[0] + radius, point[1] + radius]
+            draw.ellipse(box, fill=yellow, outline=black)
+        if label:
+            mx = (p1[0] + p2[0]) // 2
+            my = (p1[1] + p2[1]) // 2 - 12
+            draw.text((mx, my), label, fill=yellow)
+        return np.asarray(img)
+    return out
+
+
+def _save_rgb_png(path, rgb):
+    if _HAS_CV2:
+        cv2.imwrite(path, cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR))
+        return True
+    if _HAS_PIL:
+        _PILImage.fromarray(rgb, mode="RGB").save(path)
+        return True
+    return False
+
+
 def _find_ffmpeg():
     """Locate FFmpeg, including its common WinGet installation directory."""
     path = shutil.which("ffmpeg")
@@ -2724,7 +3225,7 @@ def _render_merge_rgb(arr, meta_colors, weights, gamma, ranges=None):
 @expose
 def cam_export_image(filename, frame_idx=0, brightness=0, contrast=100,
                      gamma=1.0, subdir=None, display_min=None,
-                     display_max=None):
+                     display_max=None, measure=None):
     """Export the currently viewed frame as a full-resolution PNG."""
     base = os.path.normpath(_base_save_dir) if subdir else os.path.normpath(_save_dir)
     if subdir:
@@ -2756,6 +3257,7 @@ def cam_export_image(filename, frame_idx=0, brightness=0, contrast=100,
         frame, color, brightness, contrast, gamma,
         display_min=display_min, display_max=display_max,
     )
+    rgb = draw_measure_overlay(rgb, measure)
 
     _ensure_exports_dir()
     stem = os.path.splitext(filename)[0]
@@ -2765,18 +3267,15 @@ def cam_export_image(filename, frame_idx=0, brightness=0, contrast=100,
         out_name = f"{stem}.png"
     out_path = os.path.join(_EXPORTS_DIR, out_name)
 
-    if _HAS_CV2:
-        cv2.imwrite(out_path, cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR))
-    elif _HAS_PIL:
-        _PILImage.fromarray(rgb, mode="RGB").save(out_path)
-    else:
+    if not _save_rgb_png(out_path, rgb):
         return {"error": "No image library available (cv2 or PIL required)"}
 
     return {"ok": True, "filename": out_name}
 
 
 @expose
-def cam_export_merge_image(filename, weights=None, gamma=1.0, subdir=None):
+def cam_export_merge_image(filename, weights=None, gamma=1.0, subdir=None,
+                           measure=None):
     """Export the current merged stack view as a full-resolution PNG."""
     base = os.path.normpath(_base_save_dir) if subdir else os.path.normpath(_save_dir)
     if subdir:
@@ -2797,17 +3296,14 @@ def cam_export_merge_image(filename, weights=None, gamma=1.0, subdir=None):
         weights = [float(x) for x in weights]
 
     rgb, _ = _render_merge_rgb(arr, meta_colors, weights, gamma)
+    rgb = draw_measure_overlay(rgb, measure)
 
     _ensure_exports_dir()
     stem = os.path.splitext(filename)[0]
     out_name = f"{stem}_merge.png"
     out_path = os.path.join(_EXPORTS_DIR, out_name)
 
-    if _HAS_CV2:
-        cv2.imwrite(out_path, cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR))
-    elif _HAS_PIL:
-        _PILImage.fromarray(rgb, mode="RGB").save(out_path)
-    else:
+    if not _save_rgb_png(out_path, rgb):
         return {"error": "No image library available"}
 
     return {"ok": True, "filename": out_name}

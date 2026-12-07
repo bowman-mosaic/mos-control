@@ -306,6 +306,38 @@ class TestFullStatus:
 
 # ── Eel wrappers ────────────────────────────────────────────────────────────
 
+def test_a_frame_sized_move_is_sent_as_encoder_counts(monkeypatch):
+    drive = MockDrive()
+    drive.Resolution = MockParam(25)
+    calls = []
+
+    def record(delta):
+        calls.append(int(delta))
+        drive.Position.RawValue += int(delta)
+
+    drive.MoveRelative = record
+    monkeypatch.setattr(nikon_ti, "_dev", lambda name: drive)
+    monkeypatch.setattr(nikon_ti, "_com_call", lambda fn: fn())
+
+    # 4.080 mm at 25 nm per count is 163,200 counts, inside ±550,000.
+    nikon_ti.x_move_relative(-4_080_000)
+
+    assert calls == [-163_200]
+    assert drive.Position.RawValue == -163_200
+
+
+def test_x_move_rejects_a_target_outside_the_stage(monkeypatch):
+    drive = MockDrive()
+    drive.Resolution = MockParam(25)
+    drive.LowerLimit = MockParam(-550_000)
+    drive.UpperLimit = MockParam(550_000)
+    monkeypatch.setattr(nikon_ti, "_dev", lambda name: drive)
+    monkeypatch.setattr(nikon_ti, "_com_call", lambda fn: fn())
+    with pytest.raises(nikon_ti.TiError, match="outside the stage range"):
+        nikon_ti.x_move_absolute(20_000_000)
+    assert drive.Position.RawValue == 0
+
+
 class TestEelWrappers:
     def test_connect(self, monkeypatch):
         ms = MockScope()

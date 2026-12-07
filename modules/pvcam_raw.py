@@ -15,6 +15,7 @@ C type cheat-sheet (from master.h):
 
 import ctypes
 import ctypes.wintypes
+import logging
 import numpy as np
 from ctypes import (
     c_short, c_ushort, c_int, c_uint, c_void_p, c_char, c_char_p,
@@ -55,6 +56,7 @@ EXPOSURE_IN_PROGRESS  = 1
 READOUT_IN_PROGRESS   = 2
 READOUT_COMPLETE      = 3
 FRAME_AVAILABLE       = READOUT_COMPLETE
+READOUT_FAILED        = 4
 
 # Abort modes
 CCS_NO_CHANGE      = 0
@@ -68,6 +70,20 @@ ATTR_TYPE     = 2
 ATTR_MIN      = 3
 ATTR_MAX      = 4
 ATTR_DEFAULT  = 5
+ATTR_INCREMENT = 6
+ATTR_ACCESS   = 7
+ATTR_AVAIL    = 8
+
+ACC_READ_ONLY  = 1
+ACC_READ_WRITE = 2
+ACC_WRITE_ONLY = 4
+
+TYPE_INT16   = 1
+TYPE_INT32   = 2
+TYPE_UNS16   = 6
+TYPE_UNS32   = 7
+TYPE_ENUM    = 9
+TYPE_BOOLEAN = 11
 
 # Helper to build PARAM_* IDs the way pvcam.h does:
 #   param_id = (type << 16) | (class_ << 24) | id_
@@ -92,6 +108,27 @@ PARAM_EXPOSURE_TIME = _param_id(3, 8, 8)   # 64-bit exposure (uns64)
 # Binning
 PARAM_BINNING_SER  = _param_id(3, 9, 165)  # serial binning (enum)
 PARAM_BINNING_PAR  = _param_id(3, 9, 166)  # parallel binning (enum)
+
+# Readout configuration. Port, then speed, then gain — PVCAM requires that
+# order, and a FireWire power cycle clears all three. Acquisition will start
+# and still never deliver a frame until they are written again.
+PARAM_READOUT_PORT   = _param_id(2, 9, 247)  # enum
+PARAM_GAIN_INDEX     = _param_id(2, 1, 512)  # int16
+PARAM_SPDTAB_INDEX   = _param_id(2, 1, 513)  # int16
+PARAM_PMODE          = _param_id(2, 9, 524)  # sensor clocking mode (enum)
+PARAM_FRAME_CAPABLE  = _param_id(2, 11, 509) # supports frame transfer (boolean)
+PMODE_NORMAL, PMODE_FT = 0, 1
+PARAM_SHTR_OPEN_MODE = _param_id(2, 9, 521)  # enum
+PARAM_CLEAR_CYCLES   = _param_id(2, 6, 97)   # uns16
+PARAM_CLEAR_MODE     = _param_id(2, 9, 523)  # enum
+PARAM_EXPOSURE_MODE  = _param_id(2, 9, 535)  # enum
+PARAM_EXP_RES_INDEX  = _param_id(3, 6, 4)    # uns16
+
+EXP_RES_ONE_MILLISEC = 0
+CLEAR_PRE_EXPOSURE   = 1
+OPEN_PRE_EXPOSURE    = 1
+
+_log = logging.getLogger(__name__)
 
 
 # ---------------------------------------------------------------------------
@@ -195,6 +232,9 @@ def _load_dll():
     # rs_bool pl_exp_start_seq(int16 hcam, void* pixel_stream)
     _dll.pl_exp_start_seq.restype  = rs_bool
     _dll.pl_exp_start_seq.argtypes = [int16, c_void_p]
+
+    _dll.pl_exp_check_status.restype = rs_bool
+    _dll.pl_exp_check_status.argtypes = [int16, POINTER(int16), POINTER(uns32)]
 
     # rs_bool pl_exp_setup_cont(int16 hcam, uns16 rgn_total,
     #     rgn_type* rgn_array, int16 exp_mode, uns32 exposure_time,
@@ -317,6 +357,16 @@ def get_param_int16(hcam, param_id, attr=ATTR_CURRENT):
     return val.value
 
 
+def get_param_int32(hcam, param_id, attr=ATTR_CURRENT):
+    dll = _load_dll()
+    val = int32(0)
+    _check(
+        dll.pl_get_param(int16(hcam), uns32(param_id), int16(attr), byref(val)),
+        f"pl_get_param(0x{param_id & 0xFFFFFFFF:08X})",
+    )
+    return val.value
+
+
 def get_param_uns32(hcam, param_id, attr=ATTR_CURRENT):
     dll = _load_dll()
     val = uns32(0)
@@ -343,6 +393,178 @@ def set_param_uns32(hcam, param_id, value):
     _check(
         dll.pl_set_param(int16(hcam), uns32(param_id), byref(val)),
         f"pl_set_param(0x{param_id & 0xFFFFFFFF:08X})",
+    )
+
+
+def set_param_value(hcam, param_id, value):
+    """Write a numeric parameter using the width PVCAM reports for it."""
+    dll = _load_dll()
+    try:
+        typ = get_param_uns16(hcam, param_id, ATTR_TYPE)
+    except Exception:
+        typ = TYPE_INT32
+    if typ == TYPE_INT16:
+        buf = int16(value)
+    elif typ in (TYPE_UNS16, TYPE_BOOLEAN):
+        buf = uns16(value)
+    elif typ == TYPE_UNS32:
+        buf = uns32(value)
+    else:
+        # TYPE_ENUM and TYPE_INT32. A wider buffer is safe: PVCAM reads
+        # only the width it expects, and little-endian keeps the low bytes.
+        buf = int32(value)
+    _check(
+        dll.pl_set_param(int16(hcam), uns32(param_id), byref(buf)),
+        f"pl_set_param(0x{param_id & 0xFFFFFFFF:08X})",
+    )
+
+
+def param_available(hcam, param_id):
+    dll = _load_dll()
+    avail = rs_bool(0)
+    ok = dll.pl_get_param(
+        int16(hcam), uns32(param_id), int16(ATTR_AVAIL), byref(avail),
+    )
+    return ok == PV_OK and bool(avail.value)
+
+
+def param_writable(hcam, param_id):
+    if not param_available(hcam, param_id):
+        return False
+    try:
+        access = get_param_uns16(hcam, param_id, ATTR_ACCESS)
+    except Exception:
+        return True
+    return access in (ACC_READ_WRITE, ACC_WRITE_ONLY)
+
+
+def _enum_param_value(hcam, param_id, index):
+    """Return the enum value at `index`, or None when it cannot be read."""
+    dll = _load_dll()
+    fn = getattr(dll, "pl_get_enum_param", None)
+    length_fn = getattr(dll, "pl_enum_str_length", None)
+    if fn is None or length_fn is None:
+        return None
+    fn.restype = rs_bool
+    fn.argtypes = [int16, uns32, uns32, POINTER(int32), c_char_p, uns32]
+    value = int32(0)
+    try:
+        length_fn.restype = rs_bool
+        length_fn.argtypes = [int16, uns32, uns32, POINTER(uns32)]
+        length = uns32()
+        if not length_fn(hcam, param_id, index, byref(length)) or not length.value:
+            return None
+        label = ctypes.create_string_buffer(length.value)
+        ok = fn(
+            int16(hcam), uns32(param_id), uns32(index),
+            byref(value), label, length,
+        )
+    except (AttributeError, OSError):
+        return None
+    if ok != PV_OK:
+        return None
+    return int(value.value)
+
+
+def _best_effort_set(hcam, param_id, value):
+    try:
+        set_param_value(hcam, param_id, value)
+        return True
+    except Exception:
+        return False
+
+
+def pp_reset(hcam):
+    """Reset on-camera post-processing. Returns False if the camera has none."""
+    dll = _load_dll()
+    fn = getattr(dll, "pl_pp_reset", None)
+    if fn is None:
+        return False
+    fn.restype = rs_bool
+    fn.argtypes = [int16]
+    try:
+        return fn(int16(hcam)) == PV_OK
+    except Exception:
+        return False
+
+
+def prime_camera(hcam):
+    """Program the sensor clocking mode, then its dependent readout settings."""
+    port = None
+    speed = None
+    gain = None
+
+    if param_writable(hcam, PARAM_PMODE):
+        frame_transfer = (param_available(hcam, PARAM_FRAME_CAPABLE)
+                          and get_param_uns16(hcam, PARAM_FRAME_CAPABLE))
+        set_param_value(hcam, PARAM_PMODE, PMODE_FT if frame_transfer else PMODE_NORMAL)
+
+    if param_writable(hcam, PARAM_READOUT_PORT):
+        port = _enum_param_value(hcam, PARAM_READOUT_PORT, 0)
+        if port is None:
+            port = get_param_int32(hcam, PARAM_READOUT_PORT)
+        set_param_value(hcam, PARAM_READOUT_PORT, port)
+
+    if param_writable(hcam, PARAM_SPDTAB_INDEX):
+        try:
+            speed = get_param_int16(hcam, PARAM_SPDTAB_INDEX, ATTR_DEFAULT)
+        except RuntimeError:
+            speed = get_param_int16(hcam, PARAM_SPDTAB_INDEX)
+        if speed < 0:
+            speed = 0
+        set_param_value(hcam, PARAM_SPDTAB_INDEX, speed)
+
+    if param_writable(hcam, PARAM_GAIN_INDEX):
+        try:
+            gain = get_param_int16(hcam, PARAM_GAIN_INDEX, ATTR_DEFAULT)
+        except Exception:
+            gain = get_param_int16(hcam, PARAM_GAIN_INDEX)
+        if not _best_effort_set(hcam, PARAM_GAIN_INDEX, gain):
+            if gain != 1 and _best_effort_set(hcam, PARAM_GAIN_INDEX, 1):
+                gain = 1
+            else:
+                set_param_value(hcam, PARAM_GAIN_INDEX, gain)
+
+    exp_ms = False
+    if param_writable(hcam, PARAM_EXP_RES_INDEX):
+        exp_ms = _best_effort_set(
+            hcam, PARAM_EXP_RES_INDEX, EXP_RES_ONE_MILLISEC,
+        )
+    if not exp_ms and param_writable(hcam, PARAM_EXP_RES):
+        exp_ms = _best_effort_set(hcam, PARAM_EXP_RES, EXP_RES_ONE_MILLISEC)
+
+    if param_writable(hcam, PARAM_EXPOSURE_MODE):
+        _best_effort_set(hcam, PARAM_EXPOSURE_MODE, TIMED_MODE)
+
+    if param_writable(hcam, PARAM_CLEAR_MODE):
+        if not _best_effort_set(hcam, PARAM_CLEAR_MODE, CLEAR_PRE_EXPOSURE):
+            try:
+                current = get_param_int32(hcam, PARAM_CLEAR_MODE)
+            except Exception:
+                current = None
+            if current is not None:
+                _best_effort_set(hcam, PARAM_CLEAR_MODE, current)
+
+    if param_writable(hcam, PARAM_CLEAR_CYCLES):
+        try:
+            cycles = get_param_uns16(hcam, PARAM_CLEAR_CYCLES)
+        except Exception:
+            cycles = 2
+        if cycles < 1:
+            cycles = 2
+        _best_effort_set(hcam, PARAM_CLEAR_CYCLES, cycles)
+
+    if param_writable(hcam, PARAM_SHTR_OPEN_MODE):
+        _best_effort_set(hcam, PARAM_SHTR_OPEN_MODE, OPEN_PRE_EXPOSURE)
+
+    try:
+        pp_reset(hcam)
+    except Exception:
+        pass
+
+    _log.info(
+        "PVCAM readout latched: port=%s speed=%s gain=%s exposure_ms=%s",
+        port, speed, gain, exp_ms,
     )
 
 
@@ -390,6 +612,7 @@ def make_region(hcam, binning=1):
 
 def setup_cont(hcam, exposure_ms, binning=1, circ_mode=CIRC_OVERWRITE):
     """Set up continuous (live) acquisition. Returns frame_size in bytes."""
+    abort_quiet(hcam)
     dll = _load_dll()
     region = make_region(hcam, binning)
     frame_bytes = uns32(0)
@@ -444,6 +667,8 @@ def get_latest_frame(hcam):
         dll.pl_exp_get_latest_frame(int16(hcam), byref(frame_ptr)),
         "pl_exp_get_latest_frame",
     )
+    if not frame_ptr.value:
+        raise RuntimeError("PVCAM returned an empty frame pointer")
     return frame_ptr
 
 
@@ -451,6 +676,14 @@ def abort(hcam, mode=CCS_HALT):
     """Abort acquisition."""
     dll = _load_dll()
     _check(dll.pl_exp_abort(int16(hcam), int16(mode)), "pl_exp_abort")
+
+
+def abort_quiet(hcam):
+    """Stop any acquisition left running. A camera that is already idle is fine."""
+    try:
+        abort(hcam)
+    except Exception:
+        pass
 
 
 def finish_seq(hcam, buffer):
@@ -468,6 +701,7 @@ def finish_seq(hcam, buffer):
 
 def setup_seq(hcam, exposure_ms, binning=1):
     """Set up a single-frame sequence. Returns frame_size in bytes."""
+    abort_quiet(hcam)
     dll = _load_dll()
     region = make_region(hcam, binning)
     frame_bytes = uns32(0)
@@ -495,6 +729,31 @@ def start_seq(hcam, buffer):
     )
 
 
+def prime_with_sequence(hcam, exposure_ms, binning, timeout_s=3):
+    """Run one finite timed acquisition before retrying continuous readout."""
+    import time
+    size = setup_seq(hcam, exposure_ms, binning)
+    if not size:
+        raise RuntimeError("PVCAM returned an empty sequence buffer size")
+    buf = ctypes.create_string_buffer(size)
+    status, arrived = int16(), uns32()
+    dll = _load_dll()
+    try:
+        start_seq(hcam, buf)
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            _check(dll.pl_exp_check_status(int16(hcam), byref(status), byref(arrived)),
+                   "pl_exp_check_status")
+            if frame_available(status.value):
+                finish_seq(hcam, buf)
+                return
+            time.sleep(0.002)
+        raise TimeoutError(f"PVCAM sequence timed out (status={status.value})")
+    except Exception:
+        abort_quiet(hcam)
+        raise
+
+
 # ---------------------------------------------------------------------------
 # High-level: frame as numpy array
 # ---------------------------------------------------------------------------
@@ -513,6 +772,13 @@ def frame_to_numpy(frame_ptr, width, height, binning=1):
     return np.ctypeslib.as_array(raw).reshape(bh, bw).copy()
 
 
+def frame_available(status):
+    """PVCAM statuses are enum values, not a progress counter."""
+    if status == READOUT_FAILED:
+        raise RuntimeError("PVCAM reported READOUT_FAILED")
+    return status == FRAME_AVAILABLE
+
+
 def poll_frame_numpy(hcam, width, height, binning=1, timeout_s=5.0):
     """Poll until a frame is ready, return it as a numpy array.
 
@@ -520,10 +786,12 @@ def poll_frame_numpy(hcam, width, height, binning=1, timeout_s=5.0):
     """
     import time
     deadline = time.monotonic() + timeout_s
+    status = arrived = count = None
     while time.monotonic() < deadline:
-        status, _, _ = check_cont_status(hcam)
-        if status >= FRAME_AVAILABLE:
+        status, arrived, count = check_cont_status(hcam)
+        if frame_available(status):
             ptr = get_latest_frame(hcam)
             return frame_to_numpy(ptr, width, height, binning)
         time.sleep(0.002)
-    raise TimeoutError(f"No frame received within {timeout_s}s")
+    raise TimeoutError(f"No PVCAM frame within {timeout_s:g}s "
+                       f"(status={status}, bytes={arrived}, buffers={count})")
