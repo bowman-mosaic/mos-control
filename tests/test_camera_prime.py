@@ -169,14 +169,19 @@ def camera():
     import modules.coolsnap as cs
     saved = (
         cs._hcam, cs._pvc_initialized, cs._sensor_w, cs._sensor_h,
-        cs._bit_depth, cs._cam_name_str,
+        cs._bit_depth, cs._cam_name_str, cs._verified_camera_name,
+        cs._needs_cold_recovery, dict(cs._last_connect_timing),
     )
     cs._hcam = None
     cs._pvc_initialized = False
+    cs._verified_camera_name = None
+    cs._needs_cold_recovery = False
+    cs._last_connect_timing = {}
     yield cs
     (
         cs._hcam, cs._pvc_initialized, cs._sensor_w, cs._sensor_h,
-        cs._bit_depth, cs._cam_name_str,
+        cs._bit_depth, cs._cam_name_str, cs._verified_camera_name,
+        cs._needs_cold_recovery, cs._last_connect_timing,
     ) = saved
 
 
@@ -340,3 +345,115 @@ def test_live_readout_failure_stops_and_reports_error(camera, monkeypatch):
     assert "frame" not in trace
     assert ("onCamStatus", "error", "Live view stopped: PVCAM reported READOUT_FAILED") in trace
     assert trace[-1] == "abort"
+
+
+def test_warm_reconnect_skips_prime_and_probe_after_verified_connect(camera, monkeypatch):
+    trace = []
+    _patch_open(monkeypatch, camera, trace)
+    first = camera.cam_connect()
+    assert first["ok"] and first["mode"] == "cold" and first["image"]
+    assert "timing_ms" in first and "save_dir" in first
+
+    camera.disconnect()
+    trace.clear()
+
+    second = camera.cam_connect()
+    assert second["ok"] and second["mode"] == "warm" and second["image"] is None
+    assert trace == ["init", ("open", "PM1394Cam00"), ("size", 7)]
+    assert camera._needs_cold_recovery is True
+
+
+def test_warm_reconnect_falls_back_to_cold_connect_on_open_error(camera, monkeypatch):
+    trace = []
+    _patch_open(monkeypatch, camera, trace)
+    camera.connect()
+    camera.disconnect()
+    trace.clear()
+
+    attempts = {"n": 0}
+
+    def flaky_size(h):
+        trace.append(("size", h))
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            raise RuntimeError("stale bus")
+        return (1392, 1040)
+
+    monkeypatch.setattr(pvc, "sensor_size", flaky_size)
+    result = camera.cam_connect()
+    assert result["ok"] and result["mode"] == "cold" and result["image"]
+    assert ("prime", 7) in trace and "frame" in trace
+    assert camera._needs_cold_recovery is False
+
+
+def test_warm_reconnect_snap_auto_recovers_after_unplug_while_disconnected(camera, monkeypatch):
+    trace = []
+    _patch_open(monkeypatch, camera, trace)
+    camera.connect()
+    camera.disconnect()
+    camera.connect()
+    assert camera._needs_cold_recovery is True
+    trace.clear()
+
+    statuses = iter([pvc.READOUT_FAILED, pvc.FRAME_AVAILABLE, pvc.FRAME_AVAILABLE])
+    monkeypatch.setattr(pvc, "check_cont_status", lambda h: (next(statuses), 0, 1))
+
+    frame = camera.snap()
+    assert frame.shape == (1040, 1392)
+    assert camera._needs_cold_recovery is False
+    assert ("prime", 7) in trace and "warmup" in trace
+
+
+def test_warm_reconnect_live_auto_recovers_after_unplug_while_disconnected(camera, monkeypatch):
+    trace = []
+    _patch_open(monkeypatch, camera, trace)
+    camera.connect()
+    camera.disconnect()
+    camera.connect()
+    assert camera._needs_cold_recovery is True
+    trace.clear()
+
+    stop_ev = threading.Event()
+    monkeypatch.setattr(camera, "_live_stop", stop_ev)
+    monkeypatch.setattr(camera, "_live_exposure_changed", threading.Event())
+    monkeypatch.setattr(camera, "push_event", lambda *args: trace.append(args))
+
+    # First check in live fails (unplugged while disconnected); recovery probe succeeds,
+    # then live gets one frame and stops cleanly.
+    statuses = iter([pvc.READOUT_FAILED, pvc.FRAME_AVAILABLE, pvc.FRAME_AVAILABLE])
+    monkeypatch.setattr(pvc, "check_cont_status", lambda h: (next(statuses), 0, 1))
+
+    def fake_get_frame(h):
+        trace.append("frame")
+        if trace.count("frame") >= 2:
+            stop_ev.set()
+        return 42
+
+    monkeypatch.setattr(pvc, "get_latest_frame", fake_get_frame)
+    camera._live_loop()
+    assert camera._needs_cold_recovery is False
+    assert ("prime", 7) in trace and "warmup" in trace
+    assert not any(isinstance(x, tuple) and x[0] == "onCamStatus" for x in trace)
+
+
+def test_cold_retry_uses_fast_binned_warmup_and_shorter_initial_timeout(camera, monkeypatch):
+    trace = []
+    _patch_open(monkeypatch, camera, trace)
+    warmup_args = []
+    timeouts = []
+
+    monkeypatch.setattr(pvc, "prime_with_sequence",
+                        lambda h, exp, b: warmup_args.append((exp, b)))
+
+    def fake_poll(h, w, hh, b, timeout_s=5.0):
+        timeouts.append(timeout_s)
+        if len(timeouts) == 1:
+            raise TimeoutError("first try stalled")
+        return np.zeros((hh // b, w // b), np.uint16)
+
+    monkeypatch.setattr(pvc, "poll_frame_numpy", fake_poll)
+    camera._exposure_ms = 250
+    frame = camera.connect()
+    assert frame.shape == (1040, 1392)
+    assert timeouts == [2.0, 5.0]
+    assert warmup_args == [(10, 4)]

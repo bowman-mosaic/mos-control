@@ -49,6 +49,9 @@ except ImportError:
 _lock = threading.Lock()
 _hcam = None              # camera handle (int16) from pvcam_raw.cam_open()
 _pvc_initialized = False
+_verified_camera_name = None  # PVCAM name once verified to deliver frames
+_needs_cold_recovery = False  # True on warm reconnect until first frame arrives
+_last_connect_timing = {}
 _sensor_w = 0             # full sensor width
 _sensor_h = 0             # full sensor height
 _bit_depth = 0
@@ -1092,69 +1095,147 @@ def _release_pvc_session(handle):
             _pvc_initialized = False
 
 
-def connect():
-    """Return the first frame from a new, verified session, or None if already open."""
+def _open_and_verify_locked(allow_warm=True, start_with_sequence=False):
+    """Open PVCAM and establish a camera handle. Caller holds _lock."""
     global _hcam, _pvc_initialized, _sensor_w, _sensor_h, _bit_depth, _cam_name_str
-    with _lock:
-        if _hcam is not None:
-            try:
-                pvc.sensor_size(_hcam)
-                return
-            except Exception:
-                _log.info("Camera handle is dead after unplug; reopening")
-                try:
-                    _release_pvc_session(_hcam)
-                except Exception:
-                    _log.warning("Error releasing stale camera session", exc_info=True)
-                _hcam = None
-        if _pvc_initialized:
-            _release_pvc_session(None)
-        retry_readout = False
-        for attempt in range(2):
-            handle = None
-            try:
-                pvc.init()
-                _pvc_initialized = True
-                if pvc.cam_count() < 1:
-                    raise CamError("No PVCAM cameras found")
-                name = pvc.cam_name(0)
-                handle = pvc.cam_open(name)
-                pvc.prime_camera(handle)
+    global _verified_camera_name, _needs_cold_recovery, _last_connect_timing
+
+    if _pvc_initialized:
+        _release_pvc_session(None)
+
+    retry_readout = start_with_sequence
+    t_start = time.monotonic()
+    for attempt in range(2):
+        handle = None
+        timing = {"init_ms": 0.0, "open_ms": 0.0, "prime_ms": 0.0, "probe_ms": 0.0}
+        try:
+            t0 = time.monotonic()
+            pvc.init()
+            _pvc_initialized = True
+            timing["init_ms"] = round((time.monotonic() - t0) * 1000.0, 1)
+
+            t0 = time.monotonic()
+            if pvc.cam_count() < 1:
+                raise CamError("No PVCAM cameras found")
+            name = pvc.cam_name(0)
+            handle = pvc.cam_open(name)
+            timing["open_ms"] = round((time.monotonic() - t0) * 1000.0, 1)
+
+            if allow_warm and attempt == 0 and _verified_camera_name == name:
                 width, height = pvc.sensor_size(handle)
                 depth = pvc.bit_depth(handle)
                 try:
                     chip = pvc.chip_name(handle)
                 except RuntimeError:
                     chip = name
-                # Exercise the same continuous-readout path used by Snap and Live.
-                # The probe is not saved and does not change the user's exposure.
-                exposure, binning = min(_exposure_ms, 100), _binning[0]
-                if retry_readout:
-                    try:
-                        pvc.prime_with_sequence(handle, exposure, binning)
-                    except (RuntimeError, TimeoutError) as err:
-                        _log.warning("Single-exposure warmup unavailable: %s", err)
-                retry_readout = True
-                frame = _single_frame(handle, width, height, exposure, binning, timeout_s=5)
-            except Exception as exc:
-                _release_pvc_session(handle)
-                if attempt:
-                    raise CamError(f"CoolSNAP startup failed after retry: {exc}") from exc
-                _log.warning("CoolSNAP startup failed (%s); reopening PVCAM", exc)
-                continue
-            _sensor_w, _sensor_h, _bit_depth, _cam_name_str = width, height, depth, chip
-            _hcam = handle  # Publish only after a frame was actually delivered.
-            return frame
+                _sensor_w, _sensor_h, _bit_depth, _cam_name_str = width, height, depth, chip
+                _hcam = handle
+                _needs_cold_recovery = True
+                timing["mode"] = "warm"
+                timing["total_ms"] = round((time.monotonic() - t_start) * 1000.0, 1)
+                _last_connect_timing = timing
+                _log.info("CoolSNAP warm connect in %.1f ms (%s)", timing["total_ms"], timing)
+                return None
+
+            t0 = time.monotonic()
+            pvc.prime_camera(handle)
+            timing["prime_ms"] = round((time.monotonic() - t0) * 1000.0, 1)
+
+            width, height = pvc.sensor_size(handle)
+            depth = pvc.bit_depth(handle)
+            try:
+                chip = pvc.chip_name(handle)
+            except RuntimeError:
+                chip = name
+            # Exercise the same continuous-readout path used by Snap and Live.
+            # The probe is not saved and does not change the user's exposure.
+            exposure, binning = min(_exposure_ms, 50), _binning[0]
+            t0 = time.monotonic()
+            if retry_readout:
+                warmup_exp = min(exposure, 10)
+                warmup_bin = (4 if width >= 4 and height >= 4
+                              and width % 4 == 0 and height % 4 == 0
+                              else binning)
+                try:
+                    pvc.prime_with_sequence(handle, warmup_exp, warmup_bin)
+                except (RuntimeError, TimeoutError) as err:
+                    _log.warning("Single-exposure warmup unavailable: %s", err)
+            retry_readout = True
+            probe_timeout = 5.0 if attempt else 2.0
+            frame = _single_frame(handle, width, height, exposure, binning,
+                                  timeout_s=probe_timeout)
+            timing["probe_ms"] = round((time.monotonic() - t0) * 1000.0, 1)
+        except Exception as exc:
+            _verified_camera_name = None
+            _needs_cold_recovery = False
+            _release_pvc_session(handle)
+            if attempt:
+                raise CamError(f"CoolSNAP startup failed after retry: {exc}") from exc
+            _log.warning("CoolSNAP startup failed (%s); reopening PVCAM", exc)
+            continue
+
+        _sensor_w, _sensor_h, _bit_depth, _cam_name_str = width, height, depth, chip
+        _hcam = handle  # Publish only after a frame was actually delivered.
+        _verified_camera_name = name
+        _needs_cold_recovery = False
+        timing["mode"] = "cold"
+        timing["total_ms"] = round((time.monotonic() - t_start) * 1000.0, 1)
+        _last_connect_timing = timing
+        _log.info("CoolSNAP cold connect in %.1f ms (%s)", timing["total_ms"], timing)
+        return frame
+
+
+def _recover_cold_handle_locked():
+    """Reopen and cold-prime a warm-reconnected handle after a readout failure."""
+    global _hcam, _verified_camera_name, _needs_cold_recovery
+    _verified_camera_name = None
+    _needs_cold_recovery = False
+    handle = _hcam
+    _hcam = None
+    try:
+        if handle is not None:
+            pvc.abort_quiet(handle)
+        _release_pvc_session(handle)
+    except Exception:
+        _log.warning("Error releasing warm camera session before cold recovery", exc_info=True)
+    _open_and_verify_locked(allow_warm=False, start_with_sequence=True)
+
+
+def connect():
+    """Return the first frame from a new cold session, or None on warm/already-open."""
+    global _hcam, _verified_camera_name, _needs_cold_recovery, _last_connect_timing
+    with _lock:
+        if _hcam is not None:
+            t0 = time.monotonic()
+            try:
+                pvc.sensor_size(_hcam)
+                _last_connect_timing = {
+                    "mode": "already_open",
+                    "total_ms": round((time.monotonic() - t0) * 1000.0, 1),
+                }
+                return None
+            except Exception:
+                _log.info("Camera handle is dead after unplug; reopening")
+                _verified_camera_name = None
+                _needs_cold_recovery = False
+                try:
+                    _release_pvc_session(_hcam)
+                except Exception:
+                    _log.warning("Error releasing stale camera session", exc_info=True)
+                _hcam = None
+        return _open_and_verify_locked(allow_warm=True)
 
 
 def disconnect():
-    global _hcam, _pvc_initialized, _pending_snap_frame, _pending_snap_scale
+    global _hcam, _pvc_initialized, _needs_cold_recovery
+    global _pending_snap_frame, _pending_snap_scale
     live_stop()
     capture_stop()
     with _pending_snap_lock:
         _pending_snap_frame = None
         _pending_snap_scale = None
     with _lock:
+        _needs_cold_recovery = False
         if _hcam is not None:
             try:
                 pvc.cam_close(_hcam)
@@ -1233,11 +1314,23 @@ def _single_frame(handle, width, height, exposure_ms, binning, timeout_s):
 
 
 def snap():
+    global _needs_cold_recovery
     with _lock:
         if _hcam is None:
             raise CamError("Camera not connected")
-        return _single_frame(_hcam, _sensor_w, _sensor_h, _exposure_ms, _binning[0],
-                             timeout_s=max(10, _exposure_ms / 1000 + 3))
+        timeout_s = max(10, _exposure_ms / 1000 + 3)
+        try:
+            frame = _single_frame(_hcam, _sensor_w, _sensor_h, _exposure_ms, _binning[0],
+                                  timeout_s=timeout_s)
+            _needs_cold_recovery = False
+            return frame
+        except Exception as exc:
+            if not _needs_cold_recovery:
+                raise
+            _log.warning("Warm reconnect needed cold recovery during snap (%s); re-priming", exc)
+            _recover_cold_handle_locked()
+            return _single_frame(_hcam, _sensor_w, _sensor_h, _exposure_ms, _binning[0],
+                                 timeout_s=timeout_s)
 
 
 def snap_and_save():
@@ -1280,7 +1373,7 @@ def _live_loop():
     Each new frame is JPEG-encoded and stored for the WebSocket streamer.
     """
     global _latest_jpeg, _live_fps, _circ_buf, _circ_buf_size
-    global _latest_raw_frame, _latest_raw_frame_seq
+    global _latest_raw_frame, _latest_raw_frame_seq, _needs_cold_recovery
     try:
         _live_exposure_changed.set()  # Start and reconfigure through the same path.
         t0 = time.monotonic()
@@ -1296,17 +1389,30 @@ def _live_loop():
                     _circ_buf = (pvc.uns16 * (_circ_buf_size // 2))()
                     pvc.start_cont(_hcam, _circ_buf, _circ_buf_size)
                 idle_since = time.monotonic()
-                wait_s = max(5.0, exposure / 1000.0 * 3 + 1)
+                base_wait = 2.0 if _needs_cold_recovery else 5.0
+                wait_s = max(base_wait, exposure / 1000.0 * 3 + 1)
 
-            status, arrived, count = pvc.check_cont_status(_hcam)
-            if not pvc.frame_available(status):
-                if time.monotonic() - idle_since > wait_s:
+            try:
+                status, arrived, count = pvc.check_cont_status(_hcam)
+                ready = pvc.frame_available(status)
+                if not ready and time.monotonic() - idle_since > wait_s:
                     raise CamError(f"No live frame within {wait_s:g}s "
                                    f"(status={status}, bytes={arrived}, buffers={count})")
+            except Exception as exc:
+                if _needs_cold_recovery and not _live_stop.is_set():
+                    _log.warning("Warm reconnect needed cold recovery in live view (%s); re-priming", exc)
+                    with _lock:
+                        _recover_cold_handle_locked()
+                    _live_exposure_changed.set()
+                    continue
+                raise
+
+            if not ready:
                 time.sleep(0.002)
                 continue
             ptr = pvc.get_latest_frame(_hcam)
             frame = pvc.frame_to_numpy(ptr, _sensor_w, _sensor_h, binning)
+            _needs_cold_recovery = False
             idle_since = time.monotonic()
             frames_count += 1
             elapsed = idle_since - t0
@@ -1331,7 +1437,8 @@ def _live_loop():
     finally:
         try:
             with _lock:
-                pvc.abort(_hcam)
+                if _hcam is not None:
+                    pvc.abort(_hcam)
         except Exception:
             pass
         _circ_buf = None
@@ -1818,9 +1925,24 @@ def cam_connect():
     try:
         frame = connect()
         info = get_camera_info()
-        return {"ok": True, "image": _frame_to_base64(frame) if frame is not None else None,
-                "name": info["name"],
-                "sensor": info["sensor_size"], "bit_depth": info["bit_depth"]}
+        timing = dict(_last_connect_timing)
+        if frame is not None:
+            t0 = time.monotonic()
+            image = _frame_to_base64(frame)
+            timing["encode_ms"] = round((time.monotonic() - t0) * 1000.0, 1)
+            timing["total_ms"] = round(timing.get("total_ms", 0.0) + timing["encode_ms"], 1)
+        else:
+            image = None
+        return {
+            "ok": True,
+            "image": image,
+            "name": info["name"],
+            "sensor": info["sensor_size"],
+            "bit_depth": info["bit_depth"],
+            "mode": timing.get("mode", "cold"),
+            "timing_ms": timing,
+            "save_dir": _save_dir,
+        }
     except Exception as e:
         return {"error": str(e)}
 

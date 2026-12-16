@@ -3188,8 +3188,11 @@ async function scopeCamConnect() {
     r.name+" \u2014 "+r.sensor[0]+"\u00d7"+r.sensor[1]+" "+r.bit_depth+"bit";
   updateIndicators();
   toast("CoolSNAP EZ connected","success");
-  logMsg("CoolSNAP EZ connected: "+r.name,"camera");
-  const dir = await api('cam_get_save_dir');
+  const timingNote = r.timing_ms && r.timing_ms.total_ms != null
+    ? ` (${r.mode || "cold"}, ${Math.round(r.timing_ms.total_ms)} ms)`
+    : "";
+  logMsg("CoolSNAP EZ connected: "+r.name+timingNote,"camera");
+  const dir = r.save_dir || await api('cam_get_save_dir');
   if(dir) document.getElementById("camSaveDir").textContent = dir;
 }
 async function scopeCamDisconnect() {
