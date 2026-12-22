@@ -116,7 +116,3 @@ In the **Timeline**, every imaging event has a `Position` dropdown — pick a ma
 - numpy, Pillow, tifffile, opencv-python (image processing)
 - comtypes (Nikon Ti COM interface, Windows only)
 - PVCAM SDK (Teledyne/Photometrics, must be installed separately)
-
-## License
-
-Internal use
